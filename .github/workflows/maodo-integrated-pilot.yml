@@ -25,7 +25,6 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/maodo-integrated-browsers
       PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
       PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
       PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -53,12 +52,16 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned official Playwright and Chromium (setup only)
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/maodo-integrated-browsers
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install playwright==1.65.2
           python -m playwright install --with-deps chromium
       - name: Run exact baseline and isolated patch candidate, no external network namespace
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/maodo-integrated-browsers
         shell: bash
         run: |
           set -euo pipefail
