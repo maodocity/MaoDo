@@ -1,0 +1,74 @@
+name: MaoDo integrated browser pilot (isolated draft only)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, converted_to_draft]
+    paths:
+      - '.github/workflows/maodo-integrated-pilot.yml'
+      - 'tools/ci/integrated-acceptance/**'
+permissions:
+  contents: read
+concurrency:
+  group: maodo-integrated-pilot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  integrated-draft-browser:
+    name: Integrated draft browser (no live services)
+    if: >-
+      github.repository == 'maodocity/MaoDo' &&
+      github.event.pull_request.head.repo.full_name == 'maodocity/MaoDo' &&
+      github.event.pull_request.head.ref == 'pilot/integrated-browser-acceptance-20261230' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.draft == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/maodo-integrated-browsers
+      PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+      PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+      PR_DRAFT: ${{ github.event.pull_request.draft }}
+    steps:
+      - name: Guard explicit same-repo draft, never a deploy event
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$GITHUB_REPOSITORY" = maodocity/MaoDo
+          test "$PR_HEAD_REPOSITORY" = "$GITHUB_REPOSITORY"
+          test "$PR_HEAD_REF" = pilot/integrated-browser-acceptance-20261230
+          test "$PR_BASE_REF" = main
+          test "$PR_DRAFT" = true
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install pinned official Playwright and Chromium (setup only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install playwright==1.65.2
+          python -m playwright install --with-deps chromium
+      - name: Run exact baseline and isolated patch candidate, no external network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only loopback exists in the new namespace. No real service is reachable,
+          # even if an unforeseen request bypasses Playwright's fail-closed route.
+          # Drop root before Chromium and the synthetic backend start.
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            test -z "$(ip route show default)"
+            exec runuser -u "$1" -- env -i HOME="$4" PATH="$5" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PLAYWRIGHT_BROWSERS_PATH="$6" "$2" -B "$3"
+          ' _ "$USER" "$(command -v python)" "$PWD/tools/ci/integrated-acceptance/run_integrated.py" "$HOME" "$PATH" "$PLAYWRIGHT_BROWSERS_PATH"
