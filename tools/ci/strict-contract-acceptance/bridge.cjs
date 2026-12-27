@@ -113,7 +113,7 @@ const clone=v=>JSON.parse(JSON.stringify(v));
 
 const readline=require('node:readline');
 const strict=fs.readFileSync(process.argv[2],'utf8'),old=fs.readFileSync(process.argv[3],'utf8');assert.equal(hash(old),'7c2aa766edbe2e46884bc2a0ae80df55dd2cb19c');
-assert.equal(hash(strict),'b7dd078b66b6db7949583548002374f2df66d975');
+assert.equal(hash(strict),'91e6e347d99d25d9a2a57a459bac57a877e06a53');
 let f,legacy,readAt=0;
 function seed(code){
  const x=fixture(code),rows=x.rows('products',BRAND),stock=x.rows('stock',BRAND);

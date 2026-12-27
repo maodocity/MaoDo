@@ -19,6 +19,12 @@ def materialize(d):
         subprocess.run(['git','apply','--check',str(HERE/patch)],cwd=d,check=True)
         subprocess.run(['git','apply',str(HERE/patch)],cwd=d,check=True)
     for name,h in H.items():assert blob((d/name).read_bytes())==h,name
+    # Preserve the exact already-reviewed RC2 baseline before applying the narrow overlay.
+    snapshot=HERE/'snapshot-binding.patch'
+    assert hashlib.sha256(snapshot.read_bytes()).hexdigest()=='33e1dbf40299a4c1aecec0cd6a6464b5e5d9075474fdfbf8172f4902b0aeff9b'
+    subprocess.run(['git','apply','--check',str(snapshot)],cwd=d,check=True)
+    subprocess.run(['git','apply',str(snapshot)],cwd=d,check=True)
+    assert blob((d/'Code.gs').read_bytes())=='91e6e347d99d25d9a2a57a459bac57a877e06a53'
     data=(d/'index.html').read_bytes();assert data.count(b'catalog.js?v=53929')==1
     (d/'index.html').write_bytes(data.replace(b'catalog.js?v=53929',('catalog.js?v='+STAMP).encode()))
     endpoints={}
@@ -98,7 +104,7 @@ def self_test(d,endpoints,bridge):
     assert bridge.call('cancel',orderNo=success['orderNo'])['ok'] and bridge.call('state')['available']==8 and bridge.call('state')['fetchCalls']==0
     for url,method,body in [('https://foreign.invalid/','GET',None),(SITE+'/catalog.js?v=53929','GET',None),(order,'POST',{'nickname':'x'}),(order+'?checkoutAuthority=1&bad=1','GET',None)]:
         r=FakeRoute(url,method,body);routes(r);assert r.blocked and r.response is None
-    print(json.dumps({'self_test':True,'source_hashes':4,'mock_post_calls':2,'unique_mock_order_writes':1,'deny_routes':4,'actual_browser':False,'actual_network':0}))
+    print(json.dumps({'self_test':True,'source_hashes':4,'snapshot_backend':'91e6e347d99d25d9a2a57a459bac57a877e06a53','mock_post_calls':2,'unique_mock_order_writes':1,'deny_routes':4,'actual_browser':False,'actual_network':0}))
 def browser_test(d,endpoints,bridge):
     from playwright.sync_api import sync_playwright,expect
     bridge.call('reset');routes=Routes(d,endpoints,bridge)
@@ -147,7 +153,12 @@ def browser_test(d,endpoints,bridge):
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--self-test',action='store_true');a=ap.parse_args()
     with tempfile.TemporaryDirectory(prefix='maodo-rc2-browser-') as tmp:
-        d=Path(tmp);e=materialize(d);b=Bridge(d)
+        d=Path(tmp);e=materialize(d)
+        test=HERE/'check-snapshot-binding.cjs'
+        assert hashlib.sha256(test.read_bytes()).hexdigest()=='c23b33727c4114701bb518c91584c504d6dc11049e255470a773e73cf0005e0a'
+        env={k:os.environ[k] for k in ('PATH','HOME','LANG','LC_ALL','SYSTEMROOT') if k in os.environ}
+        subprocess.run(['node',str(test),str(d/'Code.gs')],cwd=d,env=env,check=True,timeout=30)
+        b=Bridge(d)
         try:
             self_test(d,e,b)
             if not a.self_test:browser_test(d,e,b)
