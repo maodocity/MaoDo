@@ -163,4 +163,8 @@ def main():
             self_test(d,e,b)
             if not a.self_test:browser_test(d,e,b)
         finally:b.close()
-if __name__=='__main__':main()
+if __name__=='__main__':
+    main()
+    # Preserve the original RC2 checks, then run RC5 in the same offline CI namespace.
+    import sys
+    subprocess.run([sys.executable,'-B',str(HERE/'rc5/run-rc5.py'),*sys.argv[1:]],check=True,timeout=180)
