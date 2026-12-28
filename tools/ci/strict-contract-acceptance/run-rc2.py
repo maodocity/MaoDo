@@ -115,7 +115,7 @@ def browser_test(d,endpoints,bridge):
         raise AssertionError('bounded route wait failed: '+kind)
     with sync_playwright() as p:
         # Existing provisioned Chromium only; never install/download. Deny every page route.
-        browser=p.chromium.launch(headless=True,args=['--disable-background-networking','--no-proxy-server'])
+        browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--disable-background-networking','--no-proxy-server'])
         context=browser.new_context(viewport={'width':390,'height':844},has_touch=True,is_mobile=True,service_workers='block')
         context.route('**/*',routes)
         page=context.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
@@ -168,3 +168,4 @@ if __name__=='__main__':
     # Preserve the original RC2 checks, then run RC5 in the same offline CI namespace.
     import sys
     subprocess.run([sys.executable,'-B',str(HERE/'rc5/run-rc5.py'),*sys.argv[1:]],check=True,timeout=180)
+    subprocess.run([sys.executable,'-B',str(HERE/'rc6-run.py'),*sys.argv[1:]],check=True,timeout=180)
