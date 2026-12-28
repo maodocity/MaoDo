@@ -1,0 +1,95 @@
+--- a/Code.gs
++++ b/Code.gs
+@@ -1,8 +1,8 @@
+ // MaoDo V4.0 order service. Set Script Properties before deployment.
+ const CHECKOUT_CONTRACT_53918_='maodo-integrity-order-envelope-v1';
+-const RELEASE_53919_='V539.18-rc5-ledger-integrity';
++const RELEASE_53919_='V539.18-rc6-checkout-hold';
+ // Release build declaration: SHA256 of UTF8 LF bytes with this one value replaced by 64 zeros.
+-const RELEASE_SOURCE_FINGERPRINT_='e3239174bd783599985098042c90ffd66678c2b1a573ab2bc9307ad1cb5aecd7';
++const RELEASE_SOURCE_FINGERPRINT_='6fd7061aa07f9415c9d1abbb74689b1ce042e4805d228910fcd9fa917597d651';
+ const RELEASE_SOURCE_FINGERPRINT_METHOD_='sha256-utf8-lf-fingerprint-zeroed-v1';
+ const RELEASE_BASE_SOURCE_FINGERPRINT_='d11a5908e2fb304c7b23b4dc67e1c2e28f4f7015baf0909d1f0a671de533c5cf';
+ // Opaque non-secret binding to the actual script project and three configured workbooks.
+@@ -17,6 +17,39 @@
+ }
+ function checkoutAuthority53918_(){return checkoutAuthoritySnapshot53918_().checkoutAuthority;}
+ function checkoutBinding53918_(snapshot=checkoutAuthoritySnapshot53918_()){return {checkoutContract:CHECKOUT_CONTRACT_53918_,checkoutAuthority:snapshot.checkoutAuthority};}
++// Explicit fail-closed public checkout hold; missing or malformed values block NEW orders.
++const CHECKOUT_ACCEPT_NEW_53920_='MAODO_CHECKOUT_ACCEPT_NEW';
++function checkoutAcceptingNew53920_(values=PropertiesService.getScriptProperties().getProperties()){
++ return values[CHECKOUT_ACCEPT_NEW_53920_]==='yes';
++}
++function checkoutHoldMessage53920_(){return '商城維護中，暫停新訂單；原訂單仍可核對。';}
++function checkoutMaintenanceOwner53920_(){
++ const email=requireAdmin_(),effective=String(Session.getEffectiveUser().getEmail()||'').trim().toLowerCase();
++ if(!effective||effective!==email)throw Error('請由已核准的專案擁有者操作接單維護閘');
++ return email;
++}
++function setCheckoutAcceptance53920_(enable){
++ checkoutMaintenanceOwner53920_();
++ const p=PropertiesService.getScriptProperties(),lock=LockService.getScriptLock();
++ lock.waitLock(20000);
++ try{
++  const owner=checkoutMaintenanceOwner53920_(),values=p.getProperties();
++  if(enable){
++   if(values.PRODUCTION_ADMIN_WRITES!=='yes')throw Error('正式管理寫入仍為凍結狀態');
++   const r=cleanupRegistry_(values[ORDER_CLEANUP_TRIGGER_REGISTRY_]);
++   if(!r||r.ownerTag!==cleanupOwnerTag_(owner)||r.orderId!==values.ORDER_SHEET_ID)throw Error('必須先由已核准擁有者核對新版維護觸發器');
++   const own=new Map(ScriptApp.getProjectTriggers().map(t=>[String(t.getUniqueId()),t.getHandlerFunction()]));
++   if(ORDER_CLEANUP_PRIVATE_.some(name=>own.get(r.ids[name])!==name)||[...own.values()].some(name=>ORDER_CLEANUP_LEGACY_.includes(name)))throw Error('正式觸發器尚未完成遷移核對');
++  }
++  const target=enable?'yes':'no';
++  p.setProperty(CHECKOUT_ACCEPT_NEW_53920_,target);
++  if(p.getProperty(CHECKOUT_ACCEPT_NEW_53920_)!==target)throw Error('接單開關寫入無法確認');
++  return {ok:true,acceptingNewOrders:enable};
++ }finally{lock.releaseLock();}
++}
++function pauseCheckout53920(){return setCheckoutAcceptance53920_(false);}
++function resumeCheckout53920(){return setCheckoutAcceptance53920_(true);}
++
+ function doGet(e) {
+   if (e?.parameter?.admin === '1') {
+     try {
+@@ -32,12 +65,13 @@
+     catch(error){console.error(error.message);gallery={ok:false,images:[]};}
+     return ContentService.createTextOutput(JSON.stringify(gallery)).setMimeType(ContentService.MimeType.JSON);
+   }
+-  let result = {service: 'MaoDo orders', version: 460, release: RELEASE_53919_, contract: CHECKOUT_CONTRACT_53918_, sourceFingerprint: RELEASE_SOURCE_FINGERPRINT_, sourceFingerprintMethod: RELEASE_SOURCE_FINGERPRINT_METHOD_, baseSourceFingerprint: RELEASE_BASE_SOURCE_FINGERPRINT_};
++  let result = {service: 'MaoDo orders', version: 460, release: RELEASE_53919_, contract: CHECKOUT_CONTRACT_53918_, sourceFingerprint: RELEASE_SOURCE_FINGERPRINT_, sourceFingerprintMethod: RELEASE_SOURCE_FINGERPRINT_METHOD_, baseSourceFingerprint: RELEASE_BASE_SOURCE_FINGERPRINT_, acceptingNewOrders: checkoutAcceptingNew53920_()};
+   if(e?.parameter?.checkoutAuthority==='1'){
+     let status;try{status={ok:true,...checkoutBinding53918_()};}catch(error){status={ok:false,message:'無法核對原訂單服務'};}
+     return ContentService.createTextOutput(JSON.stringify(status)).setMimeType(ContentService.MimeType.JSON);
+   }
+   if(e?.parameter?.checkout==='1'){
++    if(!checkoutAcceptingNew53920_())return ContentService.createTextOutput(JSON.stringify({ok:false,message:checkoutHoldMessage53920_()})).setMimeType(ContentService.MimeType.JSON);
+     let quote;
+     try{
+       const authoritySnapshot=checkoutAuthoritySnapshot53918_(),productBook=SpreadsheetApp.openById(authoritySnapshot.productId),{rows,ix}=publicStockCatalogRows_(authoritySnapshot.productId),settings=storeSettings53915_();
+@@ -106,6 +140,7 @@
+  const old=previous.find(r=>r[10]===p.requestId);
+  if(old){if(old[11]!==digest)reject_('送單識別碼已使用，請勿修改原請求');return {ok:true,orderNo:old[1],date:orderDate536_(old[2]),count:old[4],total:old[5],shipping:old[6]||'',shippingFee:FEES_[old[6]]??null,grandTotal:typeof old[7]==='number'?old[7]:null}}
+  requestAbsentVerified=true;
++ if(!checkoutAcceptingNew53920_(values))reject_(checkoutHoldMessage53920_());
+  if(!['pickup','home'].includes(p.delivery))reject_('請重新整理並選擇配送方式');
+  const now=new Date(),date=Utilities.formatDate(now,'Asia/Taipei','yyyy/MM/dd HH:mm:ss'),day=Utilities.formatDate(now,'Asia/Taipei','yyyyMMdd');
+  const recent=previous.filter(r=>String(r[1]).startsWith('MD'+day+'-')).length;if(recent>=300)reject_('今日網路接單已達上限，請聯繫官方 LINE');
+@@ -127,6 +162,7 @@
+  // External configuration edits do not take the ScriptLock. Recheck immediately before
+  // the first write; if changed, keep the strict envelope unconfirmed instead of clearing it.
+  if(authoritySnapshot&&checkoutAuthority53918_()!==authoritySnapshot.checkoutAuthority)throw Error('Checkout authority changed before write');
++ if(props.getProperty(CHECKOUT_ACCEPT_NEW_53920_)!=='yes')reject_(checkoutHoldMessage53920_());
+  writeMayHaveStarted=true;
+  const seq=Math.max(max,Number(props.getProperty('SEQ_'+day))||0)+1;props.setProperty('SEQ_'+day,String(seq));const no=prefix+String(seq).padStart(4,'0');
+  const row=v=>({values:v.map(x=>({userEnteredValue:typeof x==='number'?{numberValue:x}:typeof x==='object'?x:{stringValue:String(x)}}))});
+--- a/Admin.html
++++ b/Admin.html
+@@ -877,7 +877,7 @@
+   document.getElementById('storefrontTestLinkStatus').textContent = ' 正式官網入口尚未載入';
+ }).publicStorefrontUrl();
+ google.script.run.withSuccessHandler(config=>{
+-  document.getElementById('writeStatus').textContent=(config.writable?'':'｜目前開放唯讀驗收')+(config.version==='正式後台 V539.18-rc5-ledger-integrity'&&config.batchAddEnabled===true&&config.sourceFingerprint==='e3239174bd783599985098042c90ffd66678c2b1a573ab2bc9307ad1cb5aecd7'?'':'｜批次後端版本待核對');
++  document.getElementById('writeStatus').textContent=(config.writable?'':'｜目前開放唯讀驗收')+(config.version==='正式後台 V539.18-rc6-checkout-hold'&&config.batchAddEnabled===true&&config.sourceFingerprint==='6fd7061aa07f9415c9d1abbb74689b1ce042e4805d228910fcd9fa917597d651'?'':'｜批次後端版本待核對');
+ }).adminSettings();
+ function renderExpiry536() {
+   const titles={near:'即期商品',expired:'已過期',unset:'未設定效期'};

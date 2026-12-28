@@ -1,0 +1,73 @@
+--- a/Code.gs
++++ b/Code.gs
+@@ -2,14 +2,16 @@
+ const CHECKOUT_CONTRACT_53918_='maodo-integrity-order-envelope-v1';
+ // Opaque non-secret binding to the actual script project and three configured workbooks.
+ // No raw IDs are returned. Moving any authority component forces pending verification.
+-function checkoutAuthority53918_(){
+- const props=PropertiesService.getScriptProperties();
+- const ids=['ORDER_SHEET_ID','PRODUCT_SHEET_ID','PUBLIC_STOCK_SHEET_ID'].map(k=>props.getProperty(k));
++// Capture one property map. The authority digest and workbook IDs must come from these exact values.
++function checkoutAuthoritySnapshot53918_(values=PropertiesService.getScriptProperties().getProperties()){
++ const ids=['ORDER_SHEET_ID','PRODUCT_SHEET_ID','PUBLIC_STOCK_SHEET_ID'].map(k=>values[k]);
+  const project=ScriptApp.getScriptId();
+  if(typeof project!=='string'||!project||ids.some(v=>typeof v!=='string'||!v)||new Set(ids).size!==3)throw Error('Checkout authority unavailable');
+- return Array.from(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(['maodo-order-authority-v1',project,...ids])),v=>(v&255).toString(16).padStart(2,'0')).join('');
++ const checkoutAuthority=Array.from(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(['maodo-order-authority-v1',project,...ids])),v=>(v&255).toString(16).padStart(2,'0')).join('');
++ return {orderId:ids[0],productId:ids[1],stockId:ids[2],checkoutAuthority};
+ }
+-function checkoutBinding53918_(){return {checkoutContract:CHECKOUT_CONTRACT_53918_,checkoutAuthority:checkoutAuthority53918_()};}
++function checkoutAuthority53918_(){return checkoutAuthoritySnapshot53918_().checkoutAuthority;}
++function checkoutBinding53918_(snapshot=checkoutAuthoritySnapshot53918_()){return {checkoutContract:CHECKOUT_CONTRACT_53918_,checkoutAuthority:snapshot.checkoutAuthority};}
+ function doGet(e) {
+   if (e?.parameter?.admin === '1') {
+     try {
+@@ -33,9 +35,9 @@
+   if(e?.parameter?.checkout==='1'){
+     let quote;
+     try{
+-      const productBook=productBook_(),{rows,ix}=publicStockCatalogRows_(productBook.getId()),settings=storeSettings53915_();
++      const authoritySnapshot=checkoutAuthoritySnapshot53918_(),productBook=SpreadsheetApp.openById(authoritySnapshot.productId),{rows,ix}=publicStockCatalogRows_(authoritySnapshot.productId),settings=storeSettings53915_();
+       const pendingSkus=checkoutProductPending53918_(productBook,rows,ix);
+-      quote={ok:true,freeShipping:settings.pickupFreeShipping,pickupFreeShipping:settings.pickupFreeShipping,homeFreeShipping:settings.homeFreeShipping,weights:[...shippingWeights53915_(rows,ix,productBook)],pendingSkus,...checkoutBinding53918_()};
++      quote={ok:true,freeShipping:settings.pickupFreeShipping,pickupFreeShipping:settings.pickupFreeShipping,homeFreeShipping:settings.homeFreeShipping,weights:[...shippingWeights53915_(rows,ix,productBook)],pendingSkus,...checkoutBinding53918_(authoritySnapshot)};
+     }catch(error){console.warn(error.message);quote={ok:false,message:'商品與配送資料暫時無法核對'};}
+     return ContentService.createTextOutput(JSON.stringify(quote)).setMimeType(ContentService.MimeType.JSON);
+   }
+@@ -84,12 +86,14 @@
+  const items=p.items.map(x=>{if(!x||typeof x.key!=='string'||x.key.length>1000||!Number.isInteger(x.qty)||x.qty<1||x.qty>999||typeof x.price!=='number'||!Number.isFinite(x.price)||x.price<0)reject_('商品資料不正確');return {key:x.key,qty:x.qty,price:x.price,...(typeof x.preorder==='boolean'?{preorder:x.preorder}:{})}});
+  if(new Set(items.map(x=>x.key)).size!==items.length)reject_('商品重複');
+  const digest=Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(p.delivery===undefined?[nickname,items]:[nickname,items,p.delivery,p.shippingFee])));
+- const props=PropertiesService.getScriptProperties(),orderId=props.getProperty('ORDER_SHEET_ID'),productId=props.getProperty('PRODUCT_SHEET_ID');
+- if(!orderId||!productId||orderId===productId)throw Error('Configuration');
+- const lock=LockService.getScriptLock();lock.waitLock(20000);
++ const props=PropertiesService.getScriptProperties(),lock=LockService.getScriptLock();lock.waitLock(20000);
+  let requestAbsentVerified=false,writeMayHaveStarted=false;
+  try{
+- if(expectedAuthority!==undefined&&checkoutAuthority53918_()!==expectedAuthority)reject_('暫時無法送單，請保留原訂單核對服務。');
++ // Lock-time captured values are used by every subsequent workbook access.
++ const values=props.getProperties(),authoritySnapshot=expectedAuthority===undefined?null:checkoutAuthoritySnapshot53918_(values);
++ if(authoritySnapshot&&authoritySnapshot.checkoutAuthority!==expectedAuthority)reject_('暫時無法送單，請保留原訂單核對服務。');
++ const orderId=authoritySnapshot?authoritySnapshot.orderId:values.ORDER_SHEET_ID,productId=authoritySnapshot?authoritySnapshot.productId:values.PRODUCT_SHEET_ID;
++ if(!orderId||!productId||orderId===productId)throw Error('Configuration');
+  const book=SpreadsheetApp.openById(orderId),head=book.getSheetByName('訂單總表'),detail=book.getSheetByName('訂單明細');
+  if(head.getRange(1,1,1,12).getDisplayValues()[0].join('|')!=='訂單狀態|訂單編號|訂購日期時間|LINE暱稱|總件數|合計|運費|總金額|付款方式|備註|請求識別碼|請求摘要')throw Error('Order schema mismatch');
+  const fresh=freshOrderHeaders536_(book);
+@@ -108,13 +112,16 @@
+  const pendingSkus=new Set(checkoutProductPending53918_(productBook,rows,ix));
+  if(lines.some(line=>pendingSkus.has(line[0])))reject_('商品與配送資料同步尚未完成，請稍後重新確認購物車');
+  const stockLines=stockOrderLines53914_(lines);
+- const stock=stockLines.length?publicStockSnapshot_(publicStockConfig_(props),book,previous,rows,ix,fresh):null;
++ const stock=stockLines.length?publicStockSnapshot_(authoritySnapshot?{sourceId:authoritySnapshot.stockId}:publicStockConfig_({getProperty:key=>values[key]??null}),book,previous,rows,ix,fresh):null;
+  if(stock&&stockLines.some(line=>{const sku=line[0],link=stock.links.get(sku),bundle=stock.mixed.get(sku);return (link&&pendingSkus.has(link.pool.id))||(bundle&&bundle.members.some(id=>pendingSkus.has(id)));}))reject_('共用庫存商品資料同步尚未完成，請稍後重新確認購物車');
+  const stockRows=stock?publicStockReservation_(stock,stockLines):[];
+  total=Math.round(total*100)/100;
+  const quote=p.delivery===undefined?null:quoteShipping53915_(p.delivery,total,lines,shippingWeights53915_(rows,ix,productBook),storeSettings53915_());
+  if(quote && quote.fee!==p.shippingFee)reject_('運費已更新，請重新確認購物車');
+  const prefix='MD'+day+'-',max=previous.reduce((n,r)=>String(r[1]).startsWith(prefix)?Math.max(n,Number(String(r[1]).slice(prefix.length))||0):n,0);
++ // External configuration edits do not take the ScriptLock. Recheck immediately before
++ // the first write; if changed, keep the strict envelope unconfirmed instead of clearing it.
++ if(authoritySnapshot&&checkoutAuthority53918_()!==authoritySnapshot.checkoutAuthority)throw Error('Checkout authority changed before write');
+  writeMayHaveStarted=true;
+  const seq=Math.max(max,Number(props.getProperty('SEQ_'+day))||0)+1;props.setProperty('SEQ_'+day,String(seq));const no=prefix+String(seq).padStart(4,'0');
+  const row=v=>({values:v.map(x=>({userEnteredValue:typeof x==='number'?{numberValue:x}:typeof x==='object'?x:{stringValue:String(x)}}))});

@@ -1,0 +1,591 @@
+--- a/Code.gs
++++ b/Code.gs
+@@ -1,5 +1,10 @@
+ // MaoDo V4.0 order service. Set Script Properties before deployment.
+ const CHECKOUT_CONTRACT_53918_='maodo-integrity-order-envelope-v1';
++const RELEASE_53919_='V539.18-rc5-ledger-integrity';
++// Release build declaration: SHA256 of UTF8 LF bytes with this one value replaced by 64 zeros.
++const RELEASE_SOURCE_FINGERPRINT_='e3239174bd783599985098042c90ffd66678c2b1a573ab2bc9307ad1cb5aecd7';
++const RELEASE_SOURCE_FINGERPRINT_METHOD_='sha256-utf8-lf-fingerprint-zeroed-v1';
++const RELEASE_BASE_SOURCE_FINGERPRINT_='d11a5908e2fb304c7b23b4dc67e1c2e28f4f7015baf0909d1f0a671de533c5cf';
+ // Opaque non-secret binding to the actual script project and three configured workbooks.
+ // No raw IDs are returned. Moving any authority component forces pending verification.
+ // Capture one property map. The authority digest and workbook IDs must come from these exact values.
+@@ -27,7 +32,7 @@
+     catch(error){console.error(error.message);gallery={ok:false,images:[]};}
+     return ContentService.createTextOutput(JSON.stringify(gallery)).setMimeType(ContentService.MimeType.JSON);
+   }
+-  let result = {service: 'MaoDo orders', version: 458, release: 'V539.18-rc2', contract: 'maodo-integrity-order-envelope-v1', sourceFingerprint: 'd11a5908e2fb304c7b23b4dc67e1c2e28f4f7015baf0909d1f0a671de533c5cf'};
++  let result = {service: 'MaoDo orders', version: 460, release: RELEASE_53919_, contract: CHECKOUT_CONTRACT_53918_, sourceFingerprint: RELEASE_SOURCE_FINGERPRINT_, sourceFingerprintMethod: RELEASE_SOURCE_FINGERPRINT_METHOD_, baseSourceFingerprint: RELEASE_BASE_SOURCE_FINGERPRINT_};
+   if(e?.parameter?.checkoutAuthority==='1'){
+     let status;try{status={ok:true,...checkoutBinding53918_()};}catch(error){status={ok:false,message:'無法核對原訂單服務'};}
+     return ContentService.createTextOutput(JSON.stringify(status)).setMimeType(ContentService.MimeType.JSON);
+@@ -43,9 +48,9 @@
+   }
+   if (e?.parameter?.stock === '1') {
+     try {
+-      const cache=CacheService.getScriptCache(), cached=cache.get('maoDo:public-stock:53918-rc2');
++      const cache=CacheService.getScriptCache(), cached=cache.get('maoDo:public-stock:53919-batch-strict');
+       result=cached?JSON.parse(cached):publicStockGet_();
+-      if (!cached) cache.put('maoDo:public-stock:53918-rc2',JSON.stringify(result),12);
++      if (!cached) cache.put('maoDo:public-stock:53919-batch-strict',JSON.stringify(result),12);
+       try {result.storefront=storefrontMeta53917_();}catch(error){console.warn(error.message);}
+     } catch (error) {
+       console.error(error.message);
+@@ -149,39 +154,98 @@
+    throw error;
+  }finally{lock.releaseLock()}
+ }
+-function checkSetup(){const p=PropertiesService.getScriptProperties();const a=SpreadsheetApp.openById(p.getProperty('ORDER_SHEET_ID'));const b=SpreadsheetApp.openById(p.getProperty('PRODUCT_SHEET_ID'));if(!a.getSheetByName('訂單總表')||!a.getSheetByName('訂單明細')||!b.getSheetByName('網站同步'))throw Error('Missing tabs');Sheets.Spreadsheets.get(a.getId(),{fields:'spreadsheetId'});console.log('MaoDo setup OK')}
++function checkSetup(){requireAdmin_();const p=PropertiesService.getScriptProperties();const a=SpreadsheetApp.openById(p.getProperty('ORDER_SHEET_ID'));const b=SpreadsheetApp.openById(p.getProperty('PRODUCT_SHEET_ID'));if(!a.getSheetByName('訂單總表')||!a.getSheetByName('訂單明細')||!b.getSheetByName('網站同步'))throw Error('Missing tabs');Sheets.Spreadsheets.get(a.getId(),{fields:'spreadsheetId'});console.log('MaoDo setup OK')}
+ 
+ 
+  // V4.1: archive orphan detail rows before removing them, under the order lock.
++// Migration: register private handlers only, keeping old public handler names inert.
++const ORDER_CLEANUP_TRIGGER_REGISTRY_='ORDER_CLEANUP_TRIGGER_REGISTRY_V1';
++const ORDER_CLEANUP_LEGACY_=['orderCleanupEdit','orderCleanupChange','orderCleanupOpen','orderCleanupTimer'];
++const ORDER_CLEANUP_PRIVATE_=['orderCleanupEdit_','orderCleanupChange_','orderCleanupOpen_','orderCleanupTimer_'];
++function cleanupOwnerTag_(email){return Array.from(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,email),v=>(v&255).toString(16).padStart(2,'0')).join('');}
++function cleanupEffectiveOwner_(){return String(Session.getEffectiveUser().getEmail()||'').trim().toLowerCase();}
++function cleanupRegistry_(raw){
++ if(!raw)return null;
++ const r=JSON.parse(raw);
++ if(!r||typeof r.orderId!=='string'||!r.orderId||!/^[a-f0-9]{64}$/.test(r.ownerTag)||!r.ids||Object.keys(r.ids).sort().join('|')!==[...ORDER_CLEANUP_PRIVATE_].sort().join('|')||ORDER_CLEANUP_PRIVATE_.some(k=>typeof r.ids[k]!=='string'||!r.ids[k])||new Set(Object.values(r.ids)).size!==ORDER_CLEANUP_PRIVATE_.length)throw Error('訂單維護觸發器紀錄不完整，需人工核對');
++ return r;
++}
+ function installOrderCleanup(){
++ const email=requireAdminWrites_(),owner=cleanupEffectiveOwner_();
++ if(!owner||email!==owner)throw Error('請由獨立專案擁有者登入 Apps Script 編輯器安裝維護觸發器');
++ const ownerTag=cleanupOwnerTag_(owner),props=PropertiesService.getScriptProperties();
++ const id=props.getProperty('ORDER_SHEET_ID');
++ if(!id)throw Error('缺少訂單資料設定');
++ const lock=LockService.getScriptLock();
++ lock.waitLock(20000);
++ const created=[];
++ let previousRaw=null,desiredRaw=null;
++ try{
+  requireAdminWrites_();
+- const id=PropertiesService.getScriptProperties().getProperty('ORDER_SHEET_ID');
++ if(props.getProperty('ORDER_SHEET_ID')!==id)throw Error('訂單資料設定已變更');
++ previousRaw=props.getProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_);
++ const previous=cleanupRegistry_(previousRaw);
++ if(previous&&previous.ownerTag!==ownerTag)throw Error('既有維護觸發器屬於其他擁有者，需人工核對');
+  const book=SpreadsheetApp.openById(id);
+- const lock=LockService.getScriptLock();lock.waitLock(20000);
+- try{
+  let archive=book.getSheetByName('明細刪除備份');
+  if(!archive){archive=book.insertSheet('明細刪除備份');archive.appendRow(['備份時間','訂單編號','商品編號','品牌','商品名稱','規格','數量','單價','小計']);archive.setFrozenRows(1)}
+  SpreadsheetApp.flush();
+- const handlers=['orderCleanupEdit','orderCleanupChange','orderCleanupOpen','orderCleanupTimer'];
+- ScriptApp.getProjectTriggers().filter(t=>handlers.includes(t.getHandlerFunction())).forEach(t=>ScriptApp.deleteTrigger(t));
+- ScriptApp.newTrigger('orderCleanupEdit').forSpreadsheet(id).onEdit().create();
+- ScriptApp.newTrigger('orderCleanupChange').forSpreadsheet(id).onChange().create();
+- ScriptApp.newTrigger('orderCleanupOpen').forSpreadsheet(id).onOpen().create();
+- ScriptApp.newTrigger('orderCleanupTimer').timeBased().everyMinutes(1).create();
++ const old=ScriptApp.getProjectTriggers().filter(t=>[...ORDER_CLEANUP_LEGACY_,...ORDER_CLEANUP_PRIVATE_].includes(t.getHandlerFunction()));
++ const ids={};
++ const register=(name,trigger)=>{created.push(trigger);ids[name]=String(trigger.getUniqueId()||'');};
++ register(ORDER_CLEANUP_PRIVATE_[0],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[0]).forSpreadsheet(id).onEdit().create());
++ register(ORDER_CLEANUP_PRIVATE_[1],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[1]).forSpreadsheet(id).onChange().create());
++ register(ORDER_CLEANUP_PRIVATE_[2],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[2]).forSpreadsheet(id).onOpen().create());
++ register(ORDER_CLEANUP_PRIVATE_[3],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[3]).timeBased().everyMinutes(1).create());
++ desiredRaw=JSON.stringify({orderId:id,ownerTag,ids});
++ cleanupRegistry_(desiredRaw);
++ if(props.getProperty('ORDER_SHEET_ID')!==id||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes')throw Error('訂單資料設定或寫入權限已變更');
++ props.setProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_,desiredRaw);
++ if(props.getProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_)!==desiredRaw)throw Error('維護觸發器紀錄無法核對');
++ // Any leftovers are inactive: legacy wrappers no-op, prior private IDs no longer registered.
++ for(const trigger of old){try{ScriptApp.deleteTrigger(trigger)}catch(error){console.warn('舊維護觸發器待人工清除')}}
++ }catch(error){
++ // Never delete the newly selected set after an ambiguous registry publication.
++ try{if(!desiredRaw||props.getProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_)===previousRaw)for(const trigger of created){try{ScriptApp.deleteTrigger(trigger)}catch(cleanupError){console.warn('未啟用觸發器待人工清除')}}}catch(readError){console.warn('維護觸發器紀錄待人工核對')}
++ throw error;
+  }finally{lock.releaseLock()}
+- console.log('MaoDo cleanup triggers installed');
+-}
+-function orderCleanupEdit(e){
+- if(!e||!e.range||!isOrderHead_(e.range.getSheet())||e.range.getColumn()>2||e.range.getLastRow()<2)return;
+- cleanupOrphanDetails_();
+-}
+-function orderCleanupChange(e){
+- if(e&&['REMOVE_ROW','INSERT_ROW','OTHER'].includes(e.changeType))cleanupOrphanDetails_();
+-}
+-function cleanupOrphanDetails_(){
+- const id=PropertiesService.getScriptProperties().getProperty('ORDER_SHEET_ID');
++ console.log('MaoDo private cleanup triggers installed');
++}
++function cleanupTriggerAuthorized_(e,handler){
++ try{
++ const props=PropertiesService.getScriptProperties(),values=props.getProperties();
++ if(values.PRODUCTION_ADMIN_WRITES!=='yes'||!e||typeof e.triggerUid!=='string'||!e.triggerUid)return false;
++ const r=cleanupRegistry_(values[ORDER_CLEANUP_TRIGGER_REGISTRY_]),owner=cleanupEffectiveOwner_();
++ const allowed=(values.ADMIN_EMAILS||'').split(',').map(x=>x.trim().toLowerCase()).filter(Boolean);
++ return !!r&&r.orderId===values.ORDER_SHEET_ID&&!!owner&&allowed.includes(owner)&&r.ownerTag===cleanupOwnerTag_(owner)&&r.ids[handler]===e.triggerUid;
++ }catch(error){console.warn('維護觸發器驗證失敗');return false;}
++}
++// Old installed triggers are deliberately inert until the owner completes migration.
++function orderCleanupEdit(){return false;}
++function orderCleanupChange(){return false;}
++function orderCleanupOpen(){return false;}
++function orderCleanupTimer(){return false;}
++function orderCleanupEdit_(e){
++ if(!cleanupTriggerAuthorized_(e,'orderCleanupEdit_')||!e.range||!isOrderHead_(e.range.getSheet())||e.range.getColumn()>2||e.range.getLastRow()<2)return false;
++ return cleanupOrphanDetails_(()=>cleanupTriggerAuthorized_(e,'orderCleanupEdit_'));
++}
++function orderCleanupChange_(e){
++ if(!cleanupTriggerAuthorized_(e,'orderCleanupChange_')||!['REMOVE_ROW','INSERT_ROW','OTHER'].includes(e.changeType))return false;
++ return cleanupOrphanDetails_(()=>cleanupTriggerAuthorized_(e,'orderCleanupChange_'));
++}
++function orderCleanupOpen_(e){if(!cleanupTriggerAuthorized_(e,'orderCleanupOpen_'))return false;return cleanupOrphanDetails_(()=>cleanupTriggerAuthorized_(e,'orderCleanupOpen_'));}
++function orderCleanupTimer_(e){if(!cleanupTriggerAuthorized_(e,'orderCleanupTimer_'))return false;return runOrderCleanupTimer_(()=>cleanupTriggerAuthorized_(e,'orderCleanupTimer_'));}
++function runOrderCleanupTimer_(guard=()=>true){
++ if(!guard()||cleanupOrphanDetails_(guard)===false)return false;
++ try{sweepExpiredStock536_(guard);}catch(error){console.error(error.message);}
++}
++function cleanupOrphanDetails_(guard=()=>true){
++ const props=PropertiesService.getScriptProperties();
++ if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes')return false;
++ const id=props.getProperty('ORDER_SHEET_ID');
+  const lock=LockService.getScriptLock();lock.waitLock(20000);
+  try{
++ if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes'||props.getProperty('ORDER_SHEET_ID')!==id)return false;
+  const book=SpreadsheetApp.openById(id),head=book.getSheetByName('訂單總表'),detail=book.getSheetByName('訂單明細'),archive=book.getSheetByName('明細刪除備份');
+  if(!head||!detail||!archive)throw Error('Missing cleanup tabs');
+  if(head.getRange(1,1,1,12).getDisplayValues()[0].join('|')!=='訂單狀態|訂單編號|訂購日期時間|LINE暱稱|總件數|合計|運費|總金額|付款方式|備註|請求識別碼|請求摘要'||detail.getRange(1,1,1,8).getDisplayValues()[0].join('|')!=='訂單編號|商品編號|品牌|商品名稱|規格|數量|單價|小計'||archive.getRange(1,1,1,9).getDisplayValues()[0].join('|')!=='備份時間|訂單編號|商品編號|品牌|商品名稱|規格|數量|單價|小計')throw Error('Cleanup schema mismatch');
+@@ -217,24 +281,21 @@
+  // Remove backups only in the same atomic batch as a verified restoration.
+  const removeBackup=archived.map((r,i)=>({no:String(r[1]),i:i+1})).filter(x=>restoredIds.has(x.no)).map(x=>x.i);
+  for(let j=removeBackup.length-1;j>=0;){let end=removeBackup[j]+1,start=removeBackup[j];j--;while(j>=0&&removeBackup[j]===start-1){start=removeBackup[j];j--}requests.push({deleteDimension:{range:{sheetId:archive.getSheetId(),dimension:'ROWS',startIndex:start,endIndex:end}}})}
++ if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes'||props.getProperty('ORDER_SHEET_ID')!==id)return false;
+  if(requests.length)Sheets.Spreadsheets.batchUpdate({requests},id);
+- PropertiesService.getScriptProperties().setProperty('ORDER_SYNC_LAST',stamp);
++ props.setProperty('ORDER_SYNC_LAST',stamp);
+  }finally{lock.releaseLock()}
+ }
+ 
+ function onOpen(){SpreadsheetApp.getUi().createMenu('MaoDo 訂單管理').addItem('立即同步訂單及歸檔','syncOrdersNow').addItem('檢查訂單資料一致性','checkOrderConsistency').addItem('查看最後同步時間','showOrderSyncTime').addToUi()}
+-function orderCleanupOpen(){cleanupOrphanDetails_()}
+-function orderCleanupTimer(){
+-  cleanupOrphanDetails_();
+-  try {sweepExpiredStock536_();} catch (error) {console.error(error.message);}
+-}
+ function syncOrdersNow(){
+  requireAdminWrites_();
+  cleanupOrphanDetails_();
+  SpreadsheetApp.getActiveSpreadsheet().toast('同步完成，請查看明細','MaoDo');
+ }
+-function showOrderSyncTime(){SpreadsheetApp.getUi().alert('最後成功核對：'+(PropertiesService.getScriptProperties().getProperty('ORDER_SYNC_LAST')||'尚未核對'))}
++function showOrderSyncTime(){requireAdmin_();SpreadsheetApp.getUi().alert('最後成功核對：'+(PropertiesService.getScriptProperties().getProperty('ORDER_SYNC_LAST')||'尚未核對'))}
+ function checkOrderConsistency(){
++ requireAdmin_();
+  const lock=LockService.getScriptLock();lock.waitLock(20000);let msg;
+  try{const b=SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('ORDER_SHEET_ID')),h=b.getSheetByName('訂單總表'),d=b.getSheetByName('訂單明細');const hs=orderHeads_(b).flatMap(orderRows_),ds=d.getLastRow()>1?d.getRange(2,1,d.getLastRow()-1,8).getValues():[];const map=new Map();ds.forEach(r=>{const k=String(r[0]),v=map.get(k)||[0,0];v[0]+=Number(r[5]);v[1]+=Number(r[7]);map.set(k,v)});const issues=[];hs.filter(r=>r[1]).forEach(r=>{const k=String(r[1]),v=map.get(k);if(!v||v[0]!==Number(r[4])||Math.abs(v[1]-Number(r[5]))>0.005)issues.push(k);map.delete(k)});msg=issues.length||map.size?'需檢查：'+[...issues,...map.keys()].join('、'):'訂單件數與金額核對一致';}finally{lock.releaseLock()}SpreadsheetApp.getUi().alert(msg);
+ }
+@@ -455,12 +516,13 @@
+   const {rows, ix} = publicStockCatalogRows_(props.getProperty('PRODUCT_SHEET_ID'));
+   const fresh=freshOrderHeaders536_(book);
+   const snapshot=publicStockSnapshot_(config,book,fresh.rows,rows,ix,fresh);
+-  return {ok:true,version:PUBLIC_STOCK_VERSION_,release:'V539.18-rc2',available:[...snapshot.available],shared:[...snapshot.links]
++  return {ok:true,version:PUBLIC_STOCK_VERSION_,release:RELEASE_53919_,available:[...snapshot.available],shared:[...snapshot.links]
+     .map(([sku,{pool,factor}])=>[sku,pool.id,factor,pool.available]),mixed:[...snapshot.mixed].map(([sku,p])=>[sku,p.factor,p.members])};
+ }
+ 
+ // Run from the project editor after configuration to create the reservation tab once.
+ function setupPublicStock() {
++  requireAdminWrites_();
+   const props = PropertiesService.getScriptProperties();
+   const config = publicStockConfig_(props);
+   publicStockSource_(config.sourceId);
+@@ -496,7 +558,7 @@
+ 
+ function inventoryVersion53917() { requireAdmin_(); return '正式後台 V539.17'; }
+ function adminSettings() {
+-  return {email: requireAdmin_(), version: '正式後台 V539.18-rc2',
++  return {email: requireAdmin_(), version: '正式後台 '+RELEASE_53919_, batchAddEnabled:true, sourceFingerprint:RELEASE_SOURCE_FINGERPRINT_, sourceFingerprintMethod:RELEASE_SOURCE_FINGERPRINT_METHOD_,
+     writable: PropertiesService.getScriptProperties().getProperty('PRODUCTION_ADMIN_WRITES') === 'yes',
+     archive: PropertiesService.getScriptProperties().getProperty('ORDER_ARCHIVE_ENABLED') === 'yes',...storeSettings53915_()};
+ }
+@@ -580,7 +642,7 @@
+ function reservedProductTab53918_(name){
+   const n=String(name).trim().toLowerCase();
+   return ['目錄','網站同步','分類管理','商品管理紀錄','商品回收桶','商品詳情圖片','商城可見性',
+-    '商品批次新增摘要','官網配送重量','商品退役編號','V530_TEST_ONLY']
++    '商品批次新增摘要','官網配送重量','商品退役編號','商品批次處理狀態','V530_TEST_ONLY']
+     .some(value=>value.toLowerCase()===n);
+ }
+ function cleanName_(v){v=String(v||'').trim();if(!v||v.length>70||/[\[\]:*?\/\\]/.test(v)||/^\s*[=+@-]/.test(v))throw Error('名稱格式不符');return v}
+@@ -759,7 +821,8 @@
+     }
+     return {requests,trashRows,trashSheets,already,weights,shippingState};
+ }
+-function batchAddProducts(tab,items){return productLock_(b=>batchAddProductsLocked533_(b,tab,items))}
++function rejectProductBatchHold_(){requireAdminWrites_();throw Error('批次新增暫停：請勿重送或拆成單筆，先核對是否已有商品，待新批次流程驗收');}
++function batchAddProducts(tab,items){return rejectProductBatchHold_();}
+ function validateBatchProduct5359_(product, meta) {
+   if (!product || !product.name || !meta.categories.includes(product.category) ||
+       !['上架', '預購', '下架', '隱藏'].includes(product.status) ||
+@@ -771,14 +834,17 @@
+   }
+ }
+ 
+-function prepareBatchProducts5359_(book, tab, items, meta) {
++function prepareBatchProducts5359_(book, tab, items, meta, snapshotValues) {
+   const brand = meta.brands.find(entry => entry.tab === tab);
+   const sheet = productTab_(book, tab);
+   if (!brand || !sheet) throw Error('品牌不存在：' + tab);
+-  fixed_(book, sheet);
+   const props = PropertiesService.getScriptProperties();
+   const key = 'SKU_FIXED_' + sheet.getSheetId();
+-  const sequence = JSON.parse(props.getProperty(key) || 'null');
++  if(snapshotValues){
++    if(sheet.getMaxColumns()<14||sheet.getRange(1,13,1,2).getDisplayValues()[0].join('|')!=='有效期限|新增時間'||!snapshotValues[key])throw Error('請先由管理員完成固定 SKU 初始化，再確認原批次');
++  }else fixed_(book,sheet);
++  const sequence = JSON.parse((snapshotValues?snapshotValues[key]:props.getProperty(key)) || 'null');
++  if(snapshotValues&&(!sequence||!/^M\d+$/.test(sequence.prefix)||!Number.isSafeInteger(sequence.next)||sequence.next<1||!Number.isSafeInteger(sequence.next+items.length)))throw Error('固定 SKU 序列無法核對');
+   if (!sequence) throw Error('缺少固定編號');
+   const start = Math.max(2, sheet.getLastRow() + 1);
+   const end = start + items.length - 1;
+@@ -823,7 +889,7 @@
+ function batchTrash5347(keys,action){requireAdmin_();if(!Array.isArray(keys)||!keys.length||!['restore','purge'].includes(action))throw Error('操作不符');const results=[];for(const key of [...new Set(keys)]){try{changeTrash(key,action);results.push({key,ok:true})}catch(e){results.push({key,ok:false,error:e.message})}}const failed=results.filter(r=>!r.ok);if(failed.length)throw Error('部分操作未完成：'+failed.map(r=>r.error).join('；')+'，請重新整理確認');return results}
+ 
+ 
+-function mixedBatchPlans53918_(book,items) {
++function mixedBatchPlans53918_(book,items,snapshotValues) {
+   if (!Array.isArray(items) || !items.length || items.length > 200) throw Error('每批限 1 至 200 項');
+   const meta = catalogMetaFast_(book);
+   const tabs = new Set(meta.brands.map(brand => brand.tab));
+@@ -834,10 +900,11 @@
+     if (!groups.has(item.tab)) groups.set(item.tab, []);
+     groups.get(item.tab).push(item);
+   }
+-  return [...groups].map(([tab, rows]) => prepareBatchProducts5359_(book, tab, rows, meta));
++  return [...groups].map(([tab, rows]) => prepareBatchProducts5359_(book, tab, rows, meta,snapshotValues));
+ }
+ // Legacy RPC retained for already-open old admin clients; it cannot identify a replay.
+-function batchAddMixed535(items) {
++function batchAddMixed535(items){return rejectProductBatchHold_();}
++function batchAddMixed535_(items) {
+   return productLock_(book => {
+     const plans=mixedBatchPlans53918_(book,items),used=new Set();
+     productBatchReceipt53918_(book,null,null,0,used);
+@@ -908,7 +975,7 @@
+   else if(tab.getRange(1,1,1,2).getValues()[0].join('|')!==RETIRED_SKU_HEADER_53918_.join('|'))throw Error('商品退役編號欄位不符，請管理員核對');
+   requests.push(stockAppend_(tab,[[id,new Date().toISOString()]]));return requests;
+ }
+-function appendHistoricalSkuRefs53918_(productBook,used) {
++function appendHistoricalSkuRefs53918_(productBook,used,snapshot) {
+   for(const id of retiredSkuState53918_(productBook).ids)used.add(id);
+   const add=(value,label)=>{
+     const sku=String(value??'').trim();
+@@ -923,7 +990,7 @@
+     if(rows.shift()?.slice(0,header.length).join('|')!==header.join('|'))throw Error('歷史商品欄位不符：'+name);
+     return rows.filter(row=>row.some(v=>v!==''&&v!==null&&v!==undefined&&v!==false));
+   };
+-  const orders=orderBookForAdmin_();
++  const orders=snapshot?SpreadsheetApp.openById(snapshot.orderId):orderBookForAdmin_();
+   const detailHeader='訂單編號|商品編號|品牌|商品名稱|規格|數量|單價|小計'.split('|');
+   for(const row of read(orders,'訂單明細',detailHeader,8)){
+     if(!row[0])throw Error('歷史訂單明細不完整');
+@@ -942,7 +1009,7 @@
+     if(!r[0]||!r[1]||(!r[4]&&r[5]))throw Error('歷史訂單保留紀錄不完整');
+     add(r[1],'訂單保留');if(r[4])add(r[4],'混搭保留');
+   }
+-  const stock=SpreadsheetApp.openById(publicStockConfig_(PropertiesService.getScriptProperties()).sourceId);
++  const stock=SpreadsheetApp.openById(snapshot?snapshot.stockId:publicStockConfig_(PropertiesService.getScriptProperties()).sourceId);
+   for(const row of read(stock,OFFICIAL_STOCK_EXTRA_,OFFICIAL_EXTRA_HEADER_,6,true))add(row[0],'手動庫存');
+   for(const row of read(stock,OFFICIAL_STOCK_LINKS_,OFFICIAL_LINK_HEADER_,3,true)){add(row[0],'共用庫存');add(row[1],'共用庫存');}
+   for(const row of read(stock,OFFICIAL_STOCK_STOPS_,OFFICIAL_STOP_HEADER_,2,true))add(row[0],'停售紀錄');
+@@ -956,7 +1023,7 @@
+     for(const line of marker.items){if(!Array.isArray(line))throw Error('歷史出貨品項格式不符');add(line[0],'出貨品項');}
+     for(const line of marker.batches){if(!Array.isArray(line))throw Error('歷史出貨批次格式不符');add(line[0],'出貨批次');}
+   }
+-  for(const key of Object.keys(PropertiesService.getScriptProperties().getProperties())){
++  for(const key of Object.keys(snapshot?snapshot.values:PropertiesService.getScriptProperties().getProperties())){
+     if(key.startsWith('SHIP_G_'))add(key.slice(7),'歷史配送重量');
+     if(key.startsWith('STOCK_SOURCE_'))add(key.slice(13),'庫存來源');
+   }
+@@ -1004,7 +1071,7 @@
+ // Validate all generated IDs before adding product rows or creating/appending the receipt.
+ // The directory and any actual SKU-header sheet (including website sync/orphan brand sheets)
+ // are checked, not only the destination groups. Trash and prior receipt IDs prevent reuse.
+-function assertProductBatchSkus53918_(book,plans,expected,used) {
++function assertProductBatchSkus53918_(book,plans,expected,used,snapshot) {
+   const skus=plans.flatMap(p=>p.skus);
+   if(skus.length!==expected||!skus.length||new Set(skus).size!==skus.length||skus.some(s=>!validGeneratedProductSku53918_(s)))throw Error('批次新增 SKU 編號重複或格式不符，請管理員核對編號序列');
+   const directory=book.getSheetByName('目錄');
+@@ -1040,7 +1107,7 @@
+       used.add(String(row[1]).trim().toUpperCase());
+     }
+   }
+-  appendHistoricalSkuRefs53918_(book,used);
++  appendHistoricalSkuRefs53918_(book,used,snapshot);
+   const conflicts=skus.filter(sku=>used.has(sku.toUpperCase()));
+   if(conflicts.length)throw Error('批次新增 SKU 已存在，請管理員核對編號序列：'+conflicts.join('、'));
+   return skus;
+@@ -1058,7 +1125,9 @@
+   requests.push(stockAppend_(tab,[row]));return requests;
+ }
+ // Versioned RPC: an old deployment does not expose it, preventing a pending new UI replay through the legacy writer.
+-function batchAddMixed53918(request) {
++function batchAddMixed53918(request){return rejectProductBatchHold_();}
++// Private candidate mechanism retained for later end-to-end authority and pending-state integration.
++function batchAddMixed53918_(request) {
+   return productLock_(book=>{
+     if(!request||!validProductBatchId53918_(request.requestId))throw Error('批次新增識別碼不符');
+     const {requestId,items}=request,accountTag=productBatchAccountTag53918_();
+@@ -1074,6 +1143,116 @@
+   });
+ }
+ 
++// Strict batch contract: one durable claim per account, exact authority, atomic product+receipt.
++const PRODUCT_BATCH_CONTRACT_53919_='maodo-product-batch-envelope-v1';
++const PRODUCT_BATCH_CLAIM_TAB_53919_='商品批次處理狀態';
++const PRODUCT_BATCH_CLAIM_HEADER_53919_=['帳號摘要','服務摘要','請求識別碼','請求摘要','品項數量','狀態','已提交SKU清單'];
++function batchSnapshot53919_(){
++ requireAdminWrites_();
++ const values=PropertiesService.getScriptProperties().getProperties(),snapshot=checkoutAuthoritySnapshot53918_(values);
++ if(values.PRODUCTION_ADMIN_WRITES!=='yes')throw Error('批次新增目前為唯讀驗收');
++ return {...snapshot,values,accountTag:productBatchAccountTag53918_()};
++}
++function batchBindingFields53919_(snapshot){return {batchContract:PRODUCT_BATCH_CONTRACT_53919_,batchAuthority:snapshot.checkoutAuthority,accountTag:snapshot.accountTag};}
++function batchBindingMatches53919_(p,snapshot){
++ const b=batchBindingFields53919_(snapshot);return p.batchContract===b.batchContract&&p.batchAuthority===b.batchAuthority&&p.accountTag===b.accountTag;
++}
++function batchClaims53919_(book){
++ const tab=book.getSheetByName(PRODUCT_BATCH_CLAIM_TAB_53919_),rows=[];
++ if(!tab||tab.getLastRow()===0)return {tab,rows};
++ const raw=readFreshRows536_(book,PRODUCT_BATCH_CLAIM_TAB_53919_,'A:G',7);
++ if(raw.shift()?.join('|')!==PRODUCT_BATCH_CLAIM_HEADER_53919_.join('|'))throw Error('批次待確認紀錄欄位不符，勿重送');
++ const ids=new Set(),active=new Set();
++ for(const [i,row] of raw.entries()){
++  if(row.every(v=>v===''))continue;
++  const [accountTag,batchAuthority,requestId,digest,count,status,committedSkus]=row;
++  if(!/^[a-f0-9]{64}$/.test(accountTag)||!/^[a-f0-9]{64}$/.test(batchAuthority)||!validProductBatchId53918_(requestId)||requestId!==requestId.toLowerCase()||ids.has(requestId)||!/^v1:[A-Za-z0-9_-]{43}=?$/.test(digest)||!Number.isInteger(count)||count<1||count>200||!['PENDING','COMMITTED','CONFIRMED'].includes(status))throw Error('批次待確認紀錄無法核對，勿重送');
++  ids.add(requestId);
++  let committed=null;
++  if(status==='PENDING'){if(committedSkus!=='')throw Error('待核對批次不應含已提交清單，勿重送');}
++  else {try{committed=JSON.parse(String(committedSkus));}catch(error){throw Error('批次已提交清單無法核對，勿重送');}
++   if(!Array.isArray(committed)||committed.length!==count||new Set(committed).size!==count||committed.some(sku=>!validGeneratedProductSku53918_(sku)))throw Error('批次已提交清單無法核對，勿重送');}
++  if(status!=='CONFIRMED'){if(active.has(accountTag))throw Error('同一管理者有多筆待核對批次，勿重送');active.add(accountTag);}
++  rows.push({accountTag,batchAuthority,requestId,digest,count,status,committed,row:i+1});
++ }
++ return {tab,rows};
++}
++function batchRequest53919_(request,snapshot){
++ if(!request||Object.keys(request).sort().join('|')!=='accountTag|batchAuthority|batchContract|items|requestId'||!validProductBatchId53918_(request.requestId)||request.requestId!==request.requestId.toLowerCase()||!batchBindingMatches53919_(request,snapshot))throw Error('原批次服務或管理者不符，勿重送');
++ const {items}=request;
++ productBatchFields53918_(items);
++ if(items.some(x=>Object.keys(x).sort().join('|')!=='category|name|price|spec|status|tab'||typeof x.price!=='string'))throw Error('原批次欄位不符，勿重送');
++ const fields=items.map(x=>[x.tab,x.category,x.name,x.spec,x.price,x.status]);
++ const digest='v1:'+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(['product-batch-strict',request.batchContract,request.batchAuthority,request.accountTag,fields])));
++ return {id:request.requestId,items,digest,count:items.length};
++}
++function batchRecheck53919_(request,plans){
++ const next=batchSnapshot53919_();
++ if(!batchBindingMatches53919_(request,next))throw Error('批次服務設定或管理者已變更，勿重送');
++ if(plans)for(const p of plans)if(next.values[p.key]!==p.originalSequence)throw Error('批次商品編號已變更，勿重送');
++ return next;
++}
++function batchClaimMatch53919_(row,request,data){
++ return row.accountTag===request.accountTag&&row.batchAuthority===request.batchAuthority&&row.digest===data.digest&&row.count===data.count;
++}
++function batchAddBinding53919(){
++ const lock=LockService.getScriptLock();lock.waitLock(20000);
++ try{const snapshot=batchSnapshot53919_(),book=SpreadsheetApp.openById(snapshot.productId),state=batchClaims53919_(book);
++ const pending=state.rows.find(x=>x.accountTag===snapshot.accountTag&&x.status!=='CONFIRMED');
++ return {ok:true,...batchBindingFields53919_(snapshot),pendingRequestId:pending?pending.requestId:null};}
++ finally{lock.releaseLock();}
++}
++function batchAddMixed53919(request){
++ const lock=LockService.getScriptLock();lock.waitLock(20000);
++ try{
++  const snapshot=batchSnapshot53919_(),data=batchRequest53919_(request,snapshot),book=SpreadsheetApp.openById(snapshot.productId),state=batchClaims53919_(book);
++  let existing=state.rows.find(x=>x.requestId===data.id);
++  if(existing&&!batchClaimMatch53919_(existing,request,data))throw Error('原批次識別碼已使用，勿重送');
++  const used=new Set(),prior=productBatchReceipt53918_(book,data.id,data.digest,data.count,used);
++  if(prior){if(!existing)throw Error('原批次收據缺少待核對紀錄，勿重送');
++   if(existing.status==='PENDING'||JSON.stringify(existing.committed)!==JSON.stringify(prior.skus))throw Error('原批次收據與提交清單不符，勿重送');
++   batchRecheck53919_(request);return {...prior,...batchBindingFields53919_(snapshot),acknowledged:existing.status==='CONFIRMED'};}
++  if(existing&&existing.status!=='PENDING')throw Error('已提交批次收據缺失，勿重送');
++  if(state.rows.some(x=>x.accountTag===request.accountTag&&x.status!=='CONFIRMED'&&x.requestId!==data.id))throw Error('已有其他批次待核對，勿新增或重送');
++  const plans=mixedBatchPlans53918_(book,data.items,snapshot.values);
++  for(const plan of plans)plan.originalSequence=snapshot.values[plan.key];
++  const skus=assertProductBatchSkus53918_(book,plans,data.count,used,snapshot);
++  batchRecheck53919_(request,plans);
++  if(!existing){
++   let tab=state.tab;
++   if(!tab){tab=book.insertSheet(PRODUCT_BATCH_CLAIM_TAB_53919_);SpreadsheetApp.flush();}
++   const requests=[];
++   if(tab.getLastRow()===0)requests.push(writeRows_(tab,0,0,[PRODUCT_BATCH_CLAIM_HEADER_53919_]));
++   requests.push(stockAppend_(tab,[[request.accountTag,request.batchAuthority,data.id,data.digest,data.count,'PENDING','']]));
++   batchRecheck53919_(request,plans);
++   Sheets.Spreadsheets.batchUpdate({requests},book.getId());
++  }
++  batchRecheck53919_(request,plans);
++  const receipts=productBatchReceiptRequests53918_(book,[data.id,data.digest,JSON.stringify(skus)]);
++  const freshClaim=batchClaims53919_(book),pending=freshClaim.rows.find(x=>x.requestId===data.id);
++  if(!freshClaim.tab||!pending||pending.status!=='PENDING'||!batchClaimMatch53919_(pending,request,data))throw Error('待核對批次紀錄已變更，勿重送');
++  const commitMarker=writeRows_(freshClaim.tab,pending.row,5,[['COMMITTED',JSON.stringify(skus)]]);
++  batchRecheck53919_(request,plans);
++  PropertiesService.getScriptProperties().setProperties(Object.fromEntries(plans.map(plan=>[plan.key,plan.sequence])));
++  batchRecheck53919_(request);
++  try{Sheets.Spreadsheets.batchUpdate({requests:[...plans.flatMap(p=>p.requests),...receipts,commitMarker]},book.getId());}finally{invalidateStock536_();}
++  return {ok:true,requestId:data.id,...batchBindingFields53919_(snapshot),skus,acknowledged:false};
++ }finally{lock.releaseLock();}
++}
++function batchAddAcknowledge53919(request){
++ const lock=LockService.getScriptLock();lock.waitLock(20000);
++ try{
++ const snapshot=batchSnapshot53919_(),data=batchRequest53919_(request,snapshot),book=SpreadsheetApp.openById(snapshot.productId),state=batchClaims53919_(book);
++ const row=state.rows.find(x=>x.requestId===data.id);
++ if(!row||!batchClaimMatch53919_(row,request,data))throw Error('原批次待確認紀錄不符，勿重送');
++ const prior=productBatchReceipt53918_(book,data.id,data.digest,data.count,new Set());
++ if(!prior)throw Error('原批次收據尚無法確認，勿重送');
++ if(row.status==='PENDING'||JSON.stringify(row.committed)!==JSON.stringify(prior.skus))throw Error('原批次收據與提交清單不符，勿重送');
++ batchRecheck53919_(request);
++ if(row.status!=='CONFIRMED')Sheets.Spreadsheets.batchUpdate({requests:[writeRows_(state.tab,row.row,5,[['CONFIRMED']])]},book.getId());
++ return {...prior,...batchBindingFields53919_(snapshot),acknowledged:true};
++ }finally{lock.releaseLock();}
++}
+ function speciesBrand5358_(sku,brand,tab){const dog=/^M(?:03|11)-/.test(String(sku))||/^狗[-－]/.test(String(tab).trim());return dog&&!/^狗[-－]/.test(String(brand))?'狗-'+brand:brand;}
+ 
+ 
+@@ -1093,7 +1272,7 @@
+ }
+ 
+ function publicStorefrontUrl() { requireAdmin_(); return 'https://maodocity.github.io/MaoDo/'; }
+-function archiveNow() { requireAdminWrites_(); orderCleanupTimer(); return true; }
++function archiveNow() { requireAdminWrites_(); runOrderCleanupTimer_(); return true; }
+ 
+ function adminStockConfig_() { return publicStockConfig_(PropertiesService.getScriptProperties()); }
+ 
+@@ -1488,7 +1667,7 @@
+ }
+ 
+ function invalidateStock536_() {
+-  try {CacheService.getScriptCache().remove('maoDo:public-stock:53918-rc2');}
++  try {CacheService.getScriptCache().remove('maoDo:public-stock:53919-batch-strict');}
+   catch (error) {console.warn(error.message);}
+ }
+ 
+@@ -1736,12 +1915,12 @@
+   return sheet;
+ }
+ 
+-function sweepExpiredStock536_() {
++function sweepExpiredStock536_(guard=()=>true) {
+   const props=PropertiesService.getScriptProperties(), today=stockToday536_();
+-  if (props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
++  if (!guard() || props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
+   const lock=LockService.getScriptLock(); lock.waitLock(20000);
+   try {
+-    if (props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
++    if (!guard() || props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
+     const book=orderBookForAdmin_(), config=adminStockConfig_();
+     const {rows,ix}=publicStockCatalogRows_(props.getProperty('PRODUCT_SHEET_ID'));
+     const fresh=freshOrderHeaders536_(book);
+@@ -1756,6 +1935,7 @@
+           '效期 '+lot.expiry+'｜分頁 '+lot.sheetId+'，第 '+(lot.row+1)+' 列','V536 自動扣庫']);
+       }
+     }
++    if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes')return;
+     if (requests.length) {
+       const logs=stockTabForWrite_(state.source,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_);
+       requests.push(stockAppend_(logs,events));
+--- a/Admin.html
++++ b/Admin.html
+@@ -266,6 +266,62 @@
+   dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+   document.body.append(dialog);draw();dialog.showModal();if(missingOnly)filterWeights();
+ }
++// Product-batch only: same origin durable pending state, single cross-tab lock, no legacy fallback.
++const BATCH_PENDING_KEY_53919='maodo-admin-batch-pending-v1';
++const BATCH_LOCK_53919='maodo-admin-batch-v1';
++const BATCH_CONTRACT_53919='maodo-product-batch-envelope-v1';
++const batchId53919=x=>typeof x==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(x);
++const batchHex53919=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
++function batchPending53919(raw){
++ if(raw===null)return null;
++ let p;try{p=JSON.parse(raw);}catch(error){throw Error('原批次紀錄無法讀取，請勿重送');}
++ if(!p||Object.keys(p).sort().join('|')!=='accountTag|batchAuthority|batchContract|items|requestId'||p.batchContract!==BATCH_CONTRACT_53919||!batchHex53919(p.batchAuthority)||!batchHex53919(p.accountTag)||!batchId53919(p.requestId)||!Array.isArray(p.items)||!p.items.length||p.items.length>200||p.items.some(x=>!x||Object.keys(x).sort().join('|')!=='category|name|price|spec|status|tab'||Object.values(x).some(v=>typeof v!=='string')))throw Error('原批次紀錄格式不符，請勿重送');
++ return p;
++}
++function batchReceipt53919(result,p){
++ return !!result&&result.ok===true&&result.requestId===p.requestId&&result.batchContract===p.batchContract&&result.batchAuthority===p.batchAuthority&&result.accountTag===p.accountTag&&typeof result.acknowledged==='boolean'&&Array.isArray(result.skus)&&result.skus.length===p.items.length&&new Set(result.skus).size===result.skus.length&&result.skus.every(x=>typeof x==='string'&&/^M\d+-\d{4,}$/.test(x));
++}
++async function batchStrictRun53919(items,retry){
++ if(!navigator.locks?.request||!crypto.randomUUID)throw Error('此瀏覽器無法安全保存批次，請勿送出');
++ return navigator.locks.request(BATCH_LOCK_53919,{mode:'exclusive',ifAvailable:true},async lock=>{
++  if(!lock)throw Error('另一個分頁正在確認批次，請勿重送');
++  let raw,p;
++  try{raw=localStorage.getItem(BATCH_PENDING_KEY_53919);p=batchPending53919(raw);}catch(error){throw Error('原批次儲存無法核對，請勿重送');}
++  if(!retry&&p)throw Error('先前批次尚未確認，請使用「確認先前批次」，勿新增或拆成單筆');
++  if(retry&&!p)throw Error('找不到原批次本機紀錄，若結果不明請由管理員核對，勿重送');
++  const binding=await productMediaCall('batchAddBinding53919');
++  if(!binding||binding.ok!==true||binding.batchContract!==BATCH_CONTRACT_53919||!batchHex53919(binding.batchAuthority)||!batchHex53919(binding.accountTag)||!(binding.pendingRequestId===null||batchId53919(binding.pendingRequestId)))throw Error('批次服務版本無法核對，請勿重送');
++  if(p){
++   if(binding.batchAuthority!==p.batchAuthority||binding.accountTag!==p.accountTag||(binding.pendingRequestId!==null&&binding.pendingRequestId!==p.requestId))throw Error('原批次服務或管理者已變更，請勿重送');
++  }else{
++   if(binding.pendingRequestId!==null)throw Error('伺服器已有待核對批次，但找不到本機紀錄，請勿新增或重送');
++   p={batchContract:binding.batchContract,batchAuthority:binding.batchAuthority,accountTag:binding.accountTag,requestId:crypto.randomUUID(),items:JSON.parse(JSON.stringify(items))};
++   raw=JSON.stringify(p);batchPending53919(raw);
++  }
++  try{
++   if(retry&&localStorage.getItem(BATCH_PENDING_KEY_53919)!==raw)throw Error('pending changed');
++   if(!retry&&localStorage.getItem(BATCH_PENDING_KEY_53919)!==null)throw Error('pending exists');
++   localStorage.setItem(BATCH_PENDING_KEY_53919,raw);
++   if(localStorage.getItem(BATCH_PENDING_KEY_53919)!==raw)throw Error('readback mismatch');
++  }catch(error){throw Error('無法保存原批次，請勿送出或重送');}
++  let result;
++  try{result=await productMediaCall('batchAddMixed53919',p);}catch(error){throw Error('批次結果待核對，原請求已保留。請勿新增或拆成單筆，僅使用「確認先前批次」');}
++  if(!batchReceipt53919(result,p))throw Error('原批次收據無法核對，勿新增或重送');
++  // A valid receipt is not cleared until the person visibly acknowledges it.
++  if(!result.acknowledged){
++   const originalSkus=JSON.stringify(result.skus);
++   if(!confirm('已核對到 '+result.skus.length+' 項商品：\n'+result.skus.join('、')+'\n\n確定已核對此批次結果？取消會保留原請求。'))throw Error('原批次收據已取得，尚未確認，請使用「確認先前批次」');
++   try{result=await productMediaCall('batchAddAcknowledge53919',p);}catch(error){throw Error('原批次收據確認結果不明，仍保留原請求，勿新增');}
++   if(!batchReceipt53919(result,p)||result.acknowledged!==true||JSON.stringify(result.skus)!==originalSkus)throw Error('原批次確認收據無法核對，勿新增');
++  }
++  try{
++   if(localStorage.getItem(BATCH_PENDING_KEY_53919)!==raw)throw Error('pending changed');
++   localStorage.removeItem(BATCH_PENDING_KEY_53919);
++   if(localStorage.getItem(BATCH_PENDING_KEY_53919)!==null)throw Error('pending remains');
++  }catch(error){throw Error('已確認收據，但本機紀錄未能清除，請勿新增；再次確認原批次');}
++  return result;
++ });
++}
+ function batchAddDialog() {
+   closeDrawer();
+   if (selected !== 1) show(1);
+@@ -300,13 +356,21 @@
+     name.focus();
+   }, item => [knownBrands.get(item.tab) || item.tab, item.name, item.category,
+     item.spec, item.price, item.status].join('｜'), (items, ok, fail) => {
+-    google.script.run.withSuccessHandler(ok).withFailureHandler(fail).batchAddMixed535(items);
++    batchStrictRun53919(items,false).then(ok,fail);
+   }, () => {
+     loadProducts();
+     productNotice('批次新增完成', '商品已新增', false);
+   });
+ 
+   const dialog = fields.closest('dialog');
++  const retry=btn('確認先前批次',async()=>{
++    if(!confirm('確認原批次後將關閉此視窗，尚未儲存的清單不會新增。繼續核對原批次？'))return;
++    retry.disabled=true;
++    try{await batchStrictRun53919(null,true);dialog.close();loadProducts();productNotice('原批次已確認','原商品已核對，不會重複新增',false);}
++    catch(error){queue.status.textContent=error.message;}
++    finally{retry.disabled=false;}
++  });
++  dialog.append(retry);
+   setProductSection('batch');
+   dialog.addEventListener('close', () => setProductSection(previousSection), {once: true});
+   const reload = btn('重新載入品牌與分類', refresh);
+@@ -813,7 +877,7 @@
+   document.getElementById('storefrontTestLinkStatus').textContent = ' 正式官網入口尚未載入';
+ }).publicStorefrontUrl();
+ google.script.run.withSuccessHandler(config=>{
+-  document.getElementById('writeStatus').textContent=config.writable?'':'｜目前開放唯讀驗收';
++  document.getElementById('writeStatus').textContent=(config.writable?'':'｜目前開放唯讀驗收')+(config.version==='正式後台 V539.18-rc5-ledger-integrity'&&config.batchAddEnabled===true&&config.sourceFingerprint==='e3239174bd783599985098042c90ffd66678c2b1a573ab2bc9307ad1cb5aecd7'?'':'｜批次後端版本待核對');
+ }).adminSettings();
+ function renderExpiry536() {
+   const titles={near:'即期商品',expired:'已過期',unset:'未設定效期'};
