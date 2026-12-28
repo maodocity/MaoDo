@@ -266,6 +266,62 @@ function batchEditProductDialog(missingOnly=false){
   dialog.addEventListener('close',()=>dialog.remove(),{once:true});
   document.body.append(dialog);draw();dialog.showModal();if(missingOnly)filterWeights();
 }
+// Product-batch only: same origin durable pending state, single cross-tab lock, no legacy fallback.
+const BATCH_PENDING_KEY_53919='maodo-admin-batch-pending-v1';
+const BATCH_LOCK_53919='maodo-admin-batch-v1';
+const BATCH_CONTRACT_53919='maodo-product-batch-envelope-v1';
+const batchId53919=x=>typeof x==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(x);
+const batchHex53919=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+function batchPending53919(raw){
+ if(raw===null)return null;
+ let p;try{p=JSON.parse(raw);}catch(error){throw Error('原批次紀錄無法讀取，請勿重送');}
+ if(!p||Object.keys(p).sort().join('|')!=='accountTag|batchAuthority|batchContract|items|requestId'||p.batchContract!==BATCH_CONTRACT_53919||!batchHex53919(p.batchAuthority)||!batchHex53919(p.accountTag)||!batchId53919(p.requestId)||!Array.isArray(p.items)||!p.items.length||p.items.length>200||p.items.some(x=>!x||Object.keys(x).sort().join('|')!=='category|name|price|spec|status|tab'||Object.values(x).some(v=>typeof v!=='string')))throw Error('原批次紀錄格式不符，請勿重送');
+ return p;
+}
+function batchReceipt53919(result,p){
+ return !!result&&result.ok===true&&result.requestId===p.requestId&&result.batchContract===p.batchContract&&result.batchAuthority===p.batchAuthority&&result.accountTag===p.accountTag&&typeof result.acknowledged==='boolean'&&Array.isArray(result.skus)&&result.skus.length===p.items.length&&new Set(result.skus).size===result.skus.length&&result.skus.every(x=>typeof x==='string'&&/^M\d+-\d{4,}$/.test(x));
+}
+async function batchStrictRun53919(items,retry){
+ if(!navigator.locks?.request||!crypto.randomUUID)throw Error('此瀏覽器無法安全保存批次，請勿送出');
+ return navigator.locks.request(BATCH_LOCK_53919,{mode:'exclusive',ifAvailable:true},async lock=>{
+  if(!lock)throw Error('另一個分頁正在確認批次，請勿重送');
+  let raw,p;
+  try{raw=localStorage.getItem(BATCH_PENDING_KEY_53919);p=batchPending53919(raw);}catch(error){throw Error('原批次儲存無法核對，請勿重送');}
+  if(!retry&&p)throw Error('先前批次尚未確認，請使用「確認先前批次」，勿新增或拆成單筆');
+  if(retry&&!p)throw Error('找不到原批次本機紀錄，若結果不明請由管理員核對，勿重送');
+  const binding=await productMediaCall('batchAddBinding53919');
+  if(!binding||binding.ok!==true||binding.batchContract!==BATCH_CONTRACT_53919||!batchHex53919(binding.batchAuthority)||!batchHex53919(binding.accountTag)||!(binding.pendingRequestId===null||batchId53919(binding.pendingRequestId)))throw Error('批次服務版本無法核對，請勿重送');
+  if(p){
+   if(binding.batchAuthority!==p.batchAuthority||binding.accountTag!==p.accountTag||(binding.pendingRequestId!==null&&binding.pendingRequestId!==p.requestId))throw Error('原批次服務或管理者已變更，請勿重送');
+  }else{
+   if(binding.pendingRequestId!==null)throw Error('伺服器已有待核對批次，但找不到本機紀錄，請勿新增或重送');
+   p={batchContract:binding.batchContract,batchAuthority:binding.batchAuthority,accountTag:binding.accountTag,requestId:crypto.randomUUID(),items:JSON.parse(JSON.stringify(items))};
+   raw=JSON.stringify(p);batchPending53919(raw);
+  }
+  try{
+   if(retry&&localStorage.getItem(BATCH_PENDING_KEY_53919)!==raw)throw Error('pending changed');
+   if(!retry&&localStorage.getItem(BATCH_PENDING_KEY_53919)!==null)throw Error('pending exists');
+   localStorage.setItem(BATCH_PENDING_KEY_53919,raw);
+   if(localStorage.getItem(BATCH_PENDING_KEY_53919)!==raw)throw Error('readback mismatch');
+  }catch(error){throw Error('無法保存原批次，請勿送出或重送');}
+  let result;
+  try{result=await productMediaCall('batchAddMixed53919',p);}catch(error){throw Error('批次結果待核對，原請求已保留。請勿新增或拆成單筆，僅使用「確認先前批次」');}
+  if(!batchReceipt53919(result,p))throw Error('原批次收據無法核對，勿新增或重送');
+  // A valid receipt is not cleared until the person visibly acknowledges it.
+  if(!result.acknowledged){
+   const originalSkus=JSON.stringify(result.skus);
+   if(!confirm('已核對到 '+result.skus.length+' 項商品：\n'+result.skus.join('、')+'\n\n確定已核對此批次結果？取消會保留原請求。'))throw Error('原批次收據已取得，尚未確認，請使用「確認先前批次」');
+   try{result=await productMediaCall('batchAddAcknowledge53919',p);}catch(error){throw Error('原批次收據確認結果不明，仍保留原請求，勿新增');}
+   if(!batchReceipt53919(result,p)||result.acknowledged!==true||JSON.stringify(result.skus)!==originalSkus)throw Error('原批次確認收據無法核對，勿新增');
+  }
+  try{
+   if(localStorage.getItem(BATCH_PENDING_KEY_53919)!==raw)throw Error('pending changed');
+   localStorage.removeItem(BATCH_PENDING_KEY_53919);
+   if(localStorage.getItem(BATCH_PENDING_KEY_53919)!==null)throw Error('pending remains');
+  }catch(error){throw Error('已確認收據，但本機紀錄未能清除，請勿新增；再次確認原批次');}
+  return result;
+ });
+}
 function batchAddDialog() {
   closeDrawer();
   if (selected !== 1) show(1);
@@ -300,13 +356,21 @@ function batchAddDialog() {
     name.focus();
   }, item => [knownBrands.get(item.tab) || item.tab, item.name, item.category,
     item.spec, item.price, item.status].join('｜'), (items, ok, fail) => {
-    google.script.run.withSuccessHandler(ok).withFailureHandler(fail).batchAddMixed535(items);
+    batchStrictRun53919(items,false).then(ok,fail);
   }, () => {
     loadProducts();
     productNotice('批次新增完成', '商品已新增', false);
   });
 
   const dialog = fields.closest('dialog');
+  const retry=btn('確認先前批次',async()=>{
+    if(!confirm('確認原批次後將關閉此視窗，尚未儲存的清單不會新增。繼續核對原批次？'))return;
+    retry.disabled=true;
+    try{await batchStrictRun53919(null,true);dialog.close();loadProducts();productNotice('原批次已確認','原商品已核對，不會重複新增',false);}
+    catch(error){queue.status.textContent=error.message;}
+    finally{retry.disabled=false;}
+  });
+  dialog.append(retry);
   setProductSection('batch');
   dialog.addEventListener('close', () => setProductSection(previousSection), {once: true});
   const reload = btn('重新載入品牌與分類', refresh);
@@ -813,7 +877,7 @@ google.script.run.withSuccessHandler(url => {
   document.getElementById('storefrontTestLinkStatus').textContent = ' 正式官網入口尚未載入';
 }).publicStorefrontUrl();
 google.script.run.withSuccessHandler(config=>{
-  document.getElementById('writeStatus').textContent=config.writable?'':'｜目前開放唯讀驗收';
+  document.getElementById('writeStatus').textContent=(config.writable?'':'｜目前開放唯讀驗收')+(config.version==='正式後台 V539.18-rc6-checkout-hold'&&config.batchAddEnabled===true&&config.sourceFingerprint==='6fd7061aa07f9415c9d1abbb74689b1ce042e4805d228910fcd9fa917597d651'?'':'｜批次後端版本待核對');
 }).adminSettings();
 function renderExpiry536() {
   const titles={near:'即期商品',expired:'已過期',unset:'未設定效期'};

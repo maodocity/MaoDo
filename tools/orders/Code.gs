@@ -1,4 +1,55 @@
 // MaoDo V4.0 order service. Set Script Properties before deployment.
+const CHECKOUT_CONTRACT_53918_='maodo-integrity-order-envelope-v1';
+const RELEASE_53919_='V539.18-rc6-checkout-hold';
+// Release build declaration: SHA256 of UTF8 LF bytes with this one value replaced by 64 zeros.
+const RELEASE_SOURCE_FINGERPRINT_='6fd7061aa07f9415c9d1abbb74689b1ce042e4805d228910fcd9fa917597d651';
+const RELEASE_SOURCE_FINGERPRINT_METHOD_='sha256-utf8-lf-fingerprint-zeroed-v1';
+const RELEASE_BASE_SOURCE_FINGERPRINT_='d11a5908e2fb304c7b23b4dc67e1c2e28f4f7015baf0909d1f0a671de533c5cf';
+// Opaque non-secret binding to the actual script project and three configured workbooks.
+// No raw IDs are returned. Moving any authority component forces pending verification.
+// Capture one property map. The authority digest and workbook IDs must come from these exact values.
+function checkoutAuthoritySnapshot53918_(values=PropertiesService.getScriptProperties().getProperties()){
+ const ids=['ORDER_SHEET_ID','PRODUCT_SHEET_ID','PUBLIC_STOCK_SHEET_ID'].map(k=>values[k]);
+ const project=ScriptApp.getScriptId();
+ if(typeof project!=='string'||!project||ids.some(v=>typeof v!=='string'||!v)||new Set(ids).size!==3)throw Error('Checkout authority unavailable');
+ const checkoutAuthority=Array.from(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(['maodo-order-authority-v1',project,...ids])),v=>(v&255).toString(16).padStart(2,'0')).join('');
+ return {orderId:ids[0],productId:ids[1],stockId:ids[2],checkoutAuthority};
+}
+function checkoutAuthority53918_(){return checkoutAuthoritySnapshot53918_().checkoutAuthority;}
+function checkoutBinding53918_(snapshot=checkoutAuthoritySnapshot53918_()){return {checkoutContract:CHECKOUT_CONTRACT_53918_,checkoutAuthority:snapshot.checkoutAuthority};}
+// Explicit fail-closed public checkout hold; missing or malformed values block NEW orders.
+const CHECKOUT_ACCEPT_NEW_53920_='MAODO_CHECKOUT_ACCEPT_NEW';
+function checkoutAcceptingNew53920_(values=PropertiesService.getScriptProperties().getProperties()){
+ return values[CHECKOUT_ACCEPT_NEW_53920_]==='yes';
+}
+function checkoutHoldMessage53920_(){return '商城維護中，暫停新訂單；原訂單仍可核對。';}
+function checkoutMaintenanceOwner53920_(){
+ const email=requireAdmin_(),effective=String(Session.getEffectiveUser().getEmail()||'').trim().toLowerCase();
+ if(!effective||effective!==email)throw Error('請由已核准的專案擁有者操作接單維護閘');
+ return email;
+}
+function setCheckoutAcceptance53920_(enable){
+ checkoutMaintenanceOwner53920_();
+ const p=PropertiesService.getScriptProperties(),lock=LockService.getScriptLock();
+ lock.waitLock(20000);
+ try{
+  const owner=checkoutMaintenanceOwner53920_(),values=p.getProperties();
+  if(enable){
+   if(values.PRODUCTION_ADMIN_WRITES!=='yes')throw Error('正式管理寫入仍為凍結狀態');
+   const r=cleanupRegistry_(values[ORDER_CLEANUP_TRIGGER_REGISTRY_]);
+   if(!r||r.ownerTag!==cleanupOwnerTag_(owner)||r.orderId!==values.ORDER_SHEET_ID)throw Error('必須先由已核准擁有者核對新版維護觸發器');
+   const own=new Map(ScriptApp.getProjectTriggers().map(t=>[String(t.getUniqueId()),t.getHandlerFunction()]));
+   if(ORDER_CLEANUP_PRIVATE_.some(name=>own.get(r.ids[name])!==name)||[...own.values()].some(name=>ORDER_CLEANUP_LEGACY_.includes(name)))throw Error('正式觸發器尚未完成遷移核對');
+  }
+  const target=enable?'yes':'no';
+  p.setProperty(CHECKOUT_ACCEPT_NEW_53920_,target);
+  if(p.getProperty(CHECKOUT_ACCEPT_NEW_53920_)!==target)throw Error('接單開關寫入無法確認');
+  return {ok:true,acceptingNewOrders:enable};
+ }finally{lock.releaseLock();}
+}
+function pauseCheckout53920(){return setCheckoutAcceptance53920_(false);}
+function resumeCheckout53920(){return setCheckoutAcceptance53920_(true);}
+
 function doGet(e) {
   if (e?.parameter?.admin === '1') {
     try {
@@ -14,17 +65,26 @@ function doGet(e) {
     catch(error){console.error(error.message);gallery={ok:false,images:[]};}
     return ContentService.createTextOutput(JSON.stringify(gallery)).setMimeType(ContentService.MimeType.JSON);
   }
-  let result = {service: 'MaoDo orders', version: 456, release: 'V539.17'};
+  let result = {service: 'MaoDo orders', version: 460, release: RELEASE_53919_, contract: CHECKOUT_CONTRACT_53918_, sourceFingerprint: RELEASE_SOURCE_FINGERPRINT_, sourceFingerprintMethod: RELEASE_SOURCE_FINGERPRINT_METHOD_, baseSourceFingerprint: RELEASE_BASE_SOURCE_FINGERPRINT_, acceptingNewOrders: checkoutAcceptingNew53920_()};
+  if(e?.parameter?.checkoutAuthority==='1'){
+    let status;try{status={ok:true,...checkoutBinding53918_()};}catch(error){status={ok:false,message:'無法核對原訂單服務'};}
+    return ContentService.createTextOutput(JSON.stringify(status)).setMimeType(ContentService.MimeType.JSON);
+  }
   if(e?.parameter?.checkout==='1'){
-    const {rows,ix}=publicStockCatalogRows_(PropertiesService.getScriptProperties().getProperty('PRODUCT_SHEET_ID'));
-    const settings=storeSettings53915_();
-    return ContentService.createTextOutput(JSON.stringify({ok:true,freeShipping:settings.pickupFreeShipping,pickupFreeShipping:settings.pickupFreeShipping,homeFreeShipping:settings.homeFreeShipping,weights:[...shippingWeights53915_(rows,ix)]})).setMimeType(ContentService.MimeType.JSON);
+    if(!checkoutAcceptingNew53920_())return ContentService.createTextOutput(JSON.stringify({ok:false,message:checkoutHoldMessage53920_()})).setMimeType(ContentService.MimeType.JSON);
+    let quote;
+    try{
+      const authoritySnapshot=checkoutAuthoritySnapshot53918_(),productBook=SpreadsheetApp.openById(authoritySnapshot.productId),{rows,ix}=publicStockCatalogRows_(authoritySnapshot.productId),settings=storeSettings53915_();
+      const pendingSkus=checkoutProductPending53918_(productBook,rows,ix);
+      quote={ok:true,freeShipping:settings.pickupFreeShipping,pickupFreeShipping:settings.pickupFreeShipping,homeFreeShipping:settings.homeFreeShipping,weights:[...shippingWeights53915_(rows,ix,productBook)],pendingSkus,...checkoutBinding53918_(authoritySnapshot)};
+    }catch(error){console.warn(error.message);quote={ok:false,message:'商品與配送資料暫時無法核對'};}
+    return ContentService.createTextOutput(JSON.stringify(quote)).setMimeType(ContentService.MimeType.JSON);
   }
   if (e?.parameter?.stock === '1') {
     try {
-      const cache=CacheService.getScriptCache(), cached=cache.get('maoDo:public-stock:53917');
+      const cache=CacheService.getScriptCache(), cached=cache.get('maoDo:public-stock:53919-batch-strict');
       result=cached?JSON.parse(cached):publicStockGet_();
-      if (!cached) cache.put('maoDo:public-stock:53917',JSON.stringify(result),12);
+      if (!cached) cache.put('maoDo:public-stock:53919-batch-strict',JSON.stringify(result),12);
       try {result.storefront=storefrontMeta53917_();}catch(error){console.warn(error.message);}
     } catch (error) {
       console.error(error.message);
@@ -33,9 +93,31 @@ function doGet(e) {
   }
   return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
 }
-function doPost(e){let result;try{result=createOrder_(JSON.parse(e.postData.contents));if(result.notify){delete result.notify;notifyOrder53915_(result);}}catch(err){result={ok:false,message:err.publicMessage||'暫時無法送單，請保留購物車並重試。'};}return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON)}
+function doPost(e){
+ let result,binding=null,requestId=null;
+ try{
+   const payload=JSON.parse(e.postData.contents);
+   let order=payload;
+   if(payload&&typeof payload==='object'&&['checkoutContract','checkoutAuthority','order'].some(k=>Object.prototype.hasOwnProperty.call(payload,k))){
+     const keys=Object.keys(payload).sort().join('|');
+     if(keys!=='checkoutAuthority|checkoutContract|order'||payload.checkoutContract!==CHECKOUT_CONTRACT_53918_||
+       typeof payload.checkoutAuthority!=='string'||!/^[a-f0-9]{64}$/.test(payload.checkoutAuthority)||
+       !payload.order||typeof payload.order!=='object'||Array.isArray(payload.order))reject_('暫時無法送單，請保留原訂單核對服務。');
+     const current=checkoutBinding53918_();
+     if(payload.checkoutAuthority!==current.checkoutAuthority)reject_('暫時無法送單，請保留原訂單核對服務。');
+     binding=current;order=payload.order;requestId=order.requestId;
+   }
+   result=createOrder_(order,binding?.checkoutAuthority);
+   if(result.notify){delete result.notify;notifyOrder53915_(result);}
+   if(binding)result={...result,...binding,requestId,disposition:'DELIVERED'};
+ }catch(err){
+   result={ok:false,message:err.publicMessage||'暫時無法送單，請保留購物車並重試。'};
+   if(binding)result={...result,...binding,requestId,disposition:err.strictNoOrder===true?'REJECTED_NO_ORDER':'VERIFY_REQUIRED'};
+ }
+ return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
+}
 function reject_(message){const e=new Error(message);e.publicMessage=message;throw e}
-function createOrder_(p){
+function createOrder_(p,expectedAuthority){
  if(!p||typeof p.requestId!=='string'||!/^[a-f0-9-]{36}$/i.test(p.requestId)||!Array.isArray(p.items)||p.items.length<1||p.items.length>100)reject_('訂單格式不正確');
  const nickname=typeof p.nickname==='string'?p.nickname.trim():'';
  if(!nickname)reject_('請填寫 LINE 暱稱');
@@ -43,16 +125,22 @@ function createOrder_(p){
  const items=p.items.map(x=>{if(!x||typeof x.key!=='string'||x.key.length>1000||!Number.isInteger(x.qty)||x.qty<1||x.qty>999||typeof x.price!=='number'||!Number.isFinite(x.price)||x.price<0)reject_('商品資料不正確');return {key:x.key,qty:x.qty,price:x.price,...(typeof x.preorder==='boolean'?{preorder:x.preorder}:{})}});
  if(new Set(items.map(x=>x.key)).size!==items.length)reject_('商品重複');
  const digest=Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(p.delivery===undefined?[nickname,items]:[nickname,items,p.delivery,p.shippingFee])));
- const props=PropertiesService.getScriptProperties(),orderId=props.getProperty('ORDER_SHEET_ID'),productId=props.getProperty('PRODUCT_SHEET_ID');
- if(!orderId||!productId||orderId===productId)throw Error('Configuration');
- const lock=LockService.getScriptLock();lock.waitLock(20000);
+ const props=PropertiesService.getScriptProperties(),lock=LockService.getScriptLock();lock.waitLock(20000);
+ let requestAbsentVerified=false,writeMayHaveStarted=false;
  try{
+ // Lock-time captured values are used by every subsequent workbook access.
+ const values=props.getProperties(),authoritySnapshot=expectedAuthority===undefined?null:checkoutAuthoritySnapshot53918_(values);
+ if(authoritySnapshot&&authoritySnapshot.checkoutAuthority!==expectedAuthority)reject_('暫時無法送單，請保留原訂單核對服務。');
+ const orderId=authoritySnapshot?authoritySnapshot.orderId:values.ORDER_SHEET_ID,productId=authoritySnapshot?authoritySnapshot.productId:values.PRODUCT_SHEET_ID;
+ if(!orderId||!productId||orderId===productId)throw Error('Configuration');
  const book=SpreadsheetApp.openById(orderId),head=book.getSheetByName('訂單總表'),detail=book.getSheetByName('訂單明細');
  if(head.getRange(1,1,1,12).getDisplayValues()[0].join('|')!=='訂單狀態|訂單編號|訂購日期時間|LINE暱稱|總件數|合計|運費|總金額|付款方式|備註|請求識別碼|請求摘要')throw Error('Order schema mismatch');
  const fresh=freshOrderHeaders536_(book);
  const previous=fresh.rows;
  const old=previous.find(r=>r[10]===p.requestId);
  if(old){if(old[11]!==digest)reject_('送單識別碼已使用，請勿修改原請求');return {ok:true,orderNo:old[1],date:orderDate536_(old[2]),count:old[4],total:old[5],shipping:old[6]||'',shippingFee:FEES_[old[6]]??null,grandTotal:typeof old[7]==='number'?old[7]:null}}
+ requestAbsentVerified=true;
+ if(!checkoutAcceptingNew53920_(values))reject_(checkoutHoldMessage53920_());
  if(!['pickup','home'].includes(p.delivery))reject_('請重新整理並選擇配送方式');
  const now=new Date(),date=Utilities.formatDate(now,'Asia/Taipei','yyyy/MM/dd HH:mm:ss'),day=Utilities.formatDate(now,'Asia/Taipei','yyyyMMdd');
  const recent=previous.filter(r=>String(r[1]).startsWith('MD'+day+'-')).length;if(recent>=300)reject_('今日網路接單已達上限，請聯繫官方 LINE');
@@ -61,13 +149,21 @@ function createOrder_(p){
  const ix={};['商品編號','品牌','商品名稱','規格','上架狀態','群組價格','大分類','商品群組','選項名稱'].forEach(k=>{ix[k]=headers.indexOf(k);if(ix[k]<0)throw Error('Missing column')});
  const map=new Map();rows.forEach(r=>{const id=String(r[ix['商品編號']]||'').trim();if(!id)return;for(const key of ['sku:'+id,JSON.stringify(['品牌','商品名稱','規格'].map(k=>String(r[ix[k]]||'').trim()))]){if(!map.has(key))map.set(key,[]);map.get(key).push(r)}});const resolved=new Set();
  let total=0,count=0;const lines=items.map(x=>{const matches=map.get(x.key)||[];if(matches.length!==1)reject_('商品資料已變更，請重新確認購物車');const r=matches[0],get=k=>String(r[ix[k]]||'').trim();if(resolved.has(get('商品編號')))reject_('商品重複');resolved.add(get('商品編號'));const raw=get('群組價格').replace(/,/g,''),price=Number(raw);const preorder=get('上架狀態')==='預購';if(!productVisible53915_(hidden,get('商品編號'),get('品牌'),get('大分類'),get('商品群組')))reject_('商品已隱藏，請重新確認購物車');if(!['上架','預購'].includes(get('上架狀態'))||(typeof x.preorder==='boolean'&&x.preorder!==preorder)||!raw||!Number.isFinite(price)||price<0||price!==x.price)reject_('商品價格或庫存狀態已變更，請重新確認購物車');const sub=Math.round(price*x.qty*100)/100;total+=sub;count+=x.qty;return [get('商品編號'),get('品牌'),get('商品名稱'),get('規格'),x.qty,price,sub,preorder?'預購':'']});
+ const pendingSkus=new Set(checkoutProductPending53918_(productBook,rows,ix));
+ if(lines.some(line=>pendingSkus.has(line[0])))reject_('商品與配送資料同步尚未完成，請稍後重新確認購物車');
  const stockLines=stockOrderLines53914_(lines);
- const stock=stockLines.length?publicStockSnapshot_(publicStockConfig_(props),book,previous,rows,ix,fresh):null;
+ const stock=stockLines.length?publicStockSnapshot_(authoritySnapshot?{sourceId:authoritySnapshot.stockId}:publicStockConfig_({getProperty:key=>values[key]??null}),book,previous,rows,ix,fresh):null;
+ if(stock&&stockLines.some(line=>{const sku=line[0],link=stock.links.get(sku),bundle=stock.mixed.get(sku);return (link&&pendingSkus.has(link.pool.id))||(bundle&&bundle.members.some(id=>pendingSkus.has(id)));}))reject_('共用庫存商品資料同步尚未完成，請稍後重新確認購物車');
  const stockRows=stock?publicStockReservation_(stock,stockLines):[];
  total=Math.round(total*100)/100;
- const quote=p.delivery===undefined?null:quoteShipping53915_(p.delivery,total,lines,shippingWeights53915_(rows,ix),storeSettings53915_());
+ const quote=p.delivery===undefined?null:quoteShipping53915_(p.delivery,total,lines,shippingWeights53915_(rows,ix,productBook),storeSettings53915_());
  if(quote && quote.fee!==p.shippingFee)reject_('運費已更新，請重新確認購物車');
  const prefix='MD'+day+'-',max=previous.reduce((n,r)=>String(r[1]).startsWith(prefix)?Math.max(n,Number(String(r[1]).slice(prefix.length))||0):n,0);
+ // External configuration edits do not take the ScriptLock. Recheck immediately before
+ // the first write; if changed, keep the strict envelope unconfirmed instead of clearing it.
+ if(authoritySnapshot&&checkoutAuthority53918_()!==authoritySnapshot.checkoutAuthority)throw Error('Checkout authority changed before write');
+ if(props.getProperty(CHECKOUT_ACCEPT_NEW_53920_)!=='yes')reject_(checkoutHoldMessage53920_());
+ writeMayHaveStarted=true;
  const seq=Math.max(max,Number(props.getProperty('SEQ_'+day))||0)+1;props.setProperty('SEQ_'+day,String(seq));const no=prefix+String(seq).padStart(4,'0');
  const row=v=>({values:v.map(x=>({userEnteredValue:typeof x==='number'?{numberValue:x}:typeof x==='object'?x:{stringValue:String(x)}}))});
  const n=fresh.activeLength+1;
@@ -89,41 +185,103 @@ function createOrder_(p){
   }),fields:'userEnteredValue,dataValidation'}}]:[])]},orderId);
  invalidateStock536_();
  return {ok:true,orderNo:no,date,count,total,shipping:quote?.label||'',shippingFee:quote?.fee??null,grandTotal:quote?.total??null,notify:true};
+ }catch(error){
+   if(expectedAuthority!==undefined&&requestAbsentVerified&&!writeMayHaveStarted&&error.publicMessage)error.strictNoOrder=true;
+   throw error;
  }finally{lock.releaseLock()}
 }
-function checkSetup(){const p=PropertiesService.getScriptProperties();const a=SpreadsheetApp.openById(p.getProperty('ORDER_SHEET_ID'));const b=SpreadsheetApp.openById(p.getProperty('PRODUCT_SHEET_ID'));if(!a.getSheetByName('訂單總表')||!a.getSheetByName('訂單明細')||!b.getSheetByName('網站同步'))throw Error('Missing tabs');Sheets.Spreadsheets.get(a.getId(),{fields:'spreadsheetId'});console.log('MaoDo setup OK')}
+function checkSetup(){requireAdmin_();const p=PropertiesService.getScriptProperties();const a=SpreadsheetApp.openById(p.getProperty('ORDER_SHEET_ID'));const b=SpreadsheetApp.openById(p.getProperty('PRODUCT_SHEET_ID'));if(!a.getSheetByName('訂單總表')||!a.getSheetByName('訂單明細')||!b.getSheetByName('網站同步'))throw Error('Missing tabs');Sheets.Spreadsheets.get(a.getId(),{fields:'spreadsheetId'});console.log('MaoDo setup OK')}
 
 
  // V4.1: archive orphan detail rows before removing them, under the order lock.
+// Migration: register private handlers only, keeping old public handler names inert.
+const ORDER_CLEANUP_TRIGGER_REGISTRY_='ORDER_CLEANUP_TRIGGER_REGISTRY_V1';
+const ORDER_CLEANUP_LEGACY_=['orderCleanupEdit','orderCleanupChange','orderCleanupOpen','orderCleanupTimer'];
+const ORDER_CLEANUP_PRIVATE_=['orderCleanupEdit_','orderCleanupChange_','orderCleanupOpen_','orderCleanupTimer_'];
+function cleanupOwnerTag_(email){return Array.from(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,email),v=>(v&255).toString(16).padStart(2,'0')).join('');}
+function cleanupEffectiveOwner_(){return String(Session.getEffectiveUser().getEmail()||'').trim().toLowerCase();}
+function cleanupRegistry_(raw){
+ if(!raw)return null;
+ const r=JSON.parse(raw);
+ if(!r||typeof r.orderId!=='string'||!r.orderId||!/^[a-f0-9]{64}$/.test(r.ownerTag)||!r.ids||Object.keys(r.ids).sort().join('|')!==[...ORDER_CLEANUP_PRIVATE_].sort().join('|')||ORDER_CLEANUP_PRIVATE_.some(k=>typeof r.ids[k]!=='string'||!r.ids[k])||new Set(Object.values(r.ids)).size!==ORDER_CLEANUP_PRIVATE_.length)throw Error('訂單維護觸發器紀錄不完整，需人工核對');
+ return r;
+}
 function installOrderCleanup(){
- requireAdminWrites_();
- const id=PropertiesService.getScriptProperties().getProperty('ORDER_SHEET_ID');
- const book=SpreadsheetApp.openById(id);
- const lock=LockService.getScriptLock();lock.waitLock(20000);
+ const email=requireAdminWrites_(),owner=cleanupEffectiveOwner_();
+ if(!owner||email!==owner)throw Error('請由獨立專案擁有者登入 Apps Script 編輯器安裝維護觸發器');
+ const ownerTag=cleanupOwnerTag_(owner),props=PropertiesService.getScriptProperties();
+ const id=props.getProperty('ORDER_SHEET_ID');
+ if(!id)throw Error('缺少訂單資料設定');
+ const lock=LockService.getScriptLock();
+ lock.waitLock(20000);
+ const created=[];
+ let previousRaw=null,desiredRaw=null;
  try{
+ requireAdminWrites_();
+ if(props.getProperty('ORDER_SHEET_ID')!==id)throw Error('訂單資料設定已變更');
+ previousRaw=props.getProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_);
+ const previous=cleanupRegistry_(previousRaw);
+ if(previous&&previous.ownerTag!==ownerTag)throw Error('既有維護觸發器屬於其他擁有者，需人工核對');
+ const book=SpreadsheetApp.openById(id);
  let archive=book.getSheetByName('明細刪除備份');
  if(!archive){archive=book.insertSheet('明細刪除備份');archive.appendRow(['備份時間','訂單編號','商品編號','品牌','商品名稱','規格','數量','單價','小計']);archive.setFrozenRows(1)}
  SpreadsheetApp.flush();
- const handlers=['orderCleanupEdit','orderCleanupChange','orderCleanupOpen','orderCleanupTimer'];
- ScriptApp.getProjectTriggers().filter(t=>handlers.includes(t.getHandlerFunction())).forEach(t=>ScriptApp.deleteTrigger(t));
- ScriptApp.newTrigger('orderCleanupEdit').forSpreadsheet(id).onEdit().create();
- ScriptApp.newTrigger('orderCleanupChange').forSpreadsheet(id).onChange().create();
- ScriptApp.newTrigger('orderCleanupOpen').forSpreadsheet(id).onOpen().create();
- ScriptApp.newTrigger('orderCleanupTimer').timeBased().everyMinutes(1).create();
+ const old=ScriptApp.getProjectTriggers().filter(t=>[...ORDER_CLEANUP_LEGACY_,...ORDER_CLEANUP_PRIVATE_].includes(t.getHandlerFunction()));
+ const ids={};
+ const register=(name,trigger)=>{created.push(trigger);ids[name]=String(trigger.getUniqueId()||'');};
+ register(ORDER_CLEANUP_PRIVATE_[0],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[0]).forSpreadsheet(id).onEdit().create());
+ register(ORDER_CLEANUP_PRIVATE_[1],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[1]).forSpreadsheet(id).onChange().create());
+ register(ORDER_CLEANUP_PRIVATE_[2],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[2]).forSpreadsheet(id).onOpen().create());
+ register(ORDER_CLEANUP_PRIVATE_[3],ScriptApp.newTrigger(ORDER_CLEANUP_PRIVATE_[3]).timeBased().everyMinutes(1).create());
+ desiredRaw=JSON.stringify({orderId:id,ownerTag,ids});
+ cleanupRegistry_(desiredRaw);
+ if(props.getProperty('ORDER_SHEET_ID')!==id||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes')throw Error('訂單資料設定或寫入權限已變更');
+ props.setProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_,desiredRaw);
+ if(props.getProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_)!==desiredRaw)throw Error('維護觸發器紀錄無法核對');
+ // Any leftovers are inactive: legacy wrappers no-op, prior private IDs no longer registered.
+ for(const trigger of old){try{ScriptApp.deleteTrigger(trigger)}catch(error){console.warn('舊維護觸發器待人工清除')}}
+ }catch(error){
+ // Never delete the newly selected set after an ambiguous registry publication.
+ try{if(!desiredRaw||props.getProperty(ORDER_CLEANUP_TRIGGER_REGISTRY_)===previousRaw)for(const trigger of created){try{ScriptApp.deleteTrigger(trigger)}catch(cleanupError){console.warn('未啟用觸發器待人工清除')}}}catch(readError){console.warn('維護觸發器紀錄待人工核對')}
+ throw error;
  }finally{lock.releaseLock()}
- console.log('MaoDo cleanup triggers installed');
+ console.log('MaoDo private cleanup triggers installed');
 }
-function orderCleanupEdit(e){
- if(!e||!e.range||!isOrderHead_(e.range.getSheet())||e.range.getColumn()>2||e.range.getLastRow()<2)return;
- cleanupOrphanDetails_();
+function cleanupTriggerAuthorized_(e,handler){
+ try{
+ const props=PropertiesService.getScriptProperties(),values=props.getProperties();
+ if(values.PRODUCTION_ADMIN_WRITES!=='yes'||!e||typeof e.triggerUid!=='string'||!e.triggerUid)return false;
+ const r=cleanupRegistry_(values[ORDER_CLEANUP_TRIGGER_REGISTRY_]),owner=cleanupEffectiveOwner_();
+ const allowed=(values.ADMIN_EMAILS||'').split(',').map(x=>x.trim().toLowerCase()).filter(Boolean);
+ return !!r&&r.orderId===values.ORDER_SHEET_ID&&!!owner&&allowed.includes(owner)&&r.ownerTag===cleanupOwnerTag_(owner)&&r.ids[handler]===e.triggerUid;
+ }catch(error){console.warn('維護觸發器驗證失敗');return false;}
 }
-function orderCleanupChange(e){
- if(e&&['REMOVE_ROW','INSERT_ROW','OTHER'].includes(e.changeType))cleanupOrphanDetails_();
+// Old installed triggers are deliberately inert until the owner completes migration.
+function orderCleanupEdit(){return false;}
+function orderCleanupChange(){return false;}
+function orderCleanupOpen(){return false;}
+function orderCleanupTimer(){return false;}
+function orderCleanupEdit_(e){
+ if(!cleanupTriggerAuthorized_(e,'orderCleanupEdit_')||!e.range||!isOrderHead_(e.range.getSheet())||e.range.getColumn()>2||e.range.getLastRow()<2)return false;
+ return cleanupOrphanDetails_(()=>cleanupTriggerAuthorized_(e,'orderCleanupEdit_'));
 }
-function cleanupOrphanDetails_(){
- const id=PropertiesService.getScriptProperties().getProperty('ORDER_SHEET_ID');
+function orderCleanupChange_(e){
+ if(!cleanupTriggerAuthorized_(e,'orderCleanupChange_')||!['REMOVE_ROW','INSERT_ROW','OTHER'].includes(e.changeType))return false;
+ return cleanupOrphanDetails_(()=>cleanupTriggerAuthorized_(e,'orderCleanupChange_'));
+}
+function orderCleanupOpen_(e){if(!cleanupTriggerAuthorized_(e,'orderCleanupOpen_'))return false;return cleanupOrphanDetails_(()=>cleanupTriggerAuthorized_(e,'orderCleanupOpen_'));}
+function orderCleanupTimer_(e){if(!cleanupTriggerAuthorized_(e,'orderCleanupTimer_'))return false;return runOrderCleanupTimer_(()=>cleanupTriggerAuthorized_(e,'orderCleanupTimer_'));}
+function runOrderCleanupTimer_(guard=()=>true){
+ if(!guard()||cleanupOrphanDetails_(guard)===false)return false;
+ try{sweepExpiredStock536_(guard);}catch(error){console.error(error.message);}
+}
+function cleanupOrphanDetails_(guard=()=>true){
+ const props=PropertiesService.getScriptProperties();
+ if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes')return false;
+ const id=props.getProperty('ORDER_SHEET_ID');
  const lock=LockService.getScriptLock();lock.waitLock(20000);
  try{
+ if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes'||props.getProperty('ORDER_SHEET_ID')!==id)return false;
  const book=SpreadsheetApp.openById(id),head=book.getSheetByName('訂單總表'),detail=book.getSheetByName('訂單明細'),archive=book.getSheetByName('明細刪除備份');
  if(!head||!detail||!archive)throw Error('Missing cleanup tabs');
  if(head.getRange(1,1,1,12).getDisplayValues()[0].join('|')!=='訂單狀態|訂單編號|訂購日期時間|LINE暱稱|總件數|合計|運費|總金額|付款方式|備註|請求識別碼|請求摘要'||detail.getRange(1,1,1,8).getDisplayValues()[0].join('|')!=='訂單編號|商品編號|品牌|商品名稱|規格|數量|單價|小計'||archive.getRange(1,1,1,9).getDisplayValues()[0].join('|')!=='備份時間|訂單編號|商品編號|品牌|商品名稱|規格|數量|單價|小計')throw Error('Cleanup schema mismatch');
@@ -159,24 +317,21 @@ function cleanupOrphanDetails_(){
  // Remove backups only in the same atomic batch as a verified restoration.
  const removeBackup=archived.map((r,i)=>({no:String(r[1]),i:i+1})).filter(x=>restoredIds.has(x.no)).map(x=>x.i);
  for(let j=removeBackup.length-1;j>=0;){let end=removeBackup[j]+1,start=removeBackup[j];j--;while(j>=0&&removeBackup[j]===start-1){start=removeBackup[j];j--}requests.push({deleteDimension:{range:{sheetId:archive.getSheetId(),dimension:'ROWS',startIndex:start,endIndex:end}}})}
+ if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes'||props.getProperty('ORDER_SHEET_ID')!==id)return false;
  if(requests.length)Sheets.Spreadsheets.batchUpdate({requests},id);
- PropertiesService.getScriptProperties().setProperty('ORDER_SYNC_LAST',stamp);
+ props.setProperty('ORDER_SYNC_LAST',stamp);
  }finally{lock.releaseLock()}
 }
 
 function onOpen(){SpreadsheetApp.getUi().createMenu('MaoDo 訂單管理').addItem('立即同步訂單及歸檔','syncOrdersNow').addItem('檢查訂單資料一致性','checkOrderConsistency').addItem('查看最後同步時間','showOrderSyncTime').addToUi()}
-function orderCleanupOpen(){cleanupOrphanDetails_()}
-function orderCleanupTimer(){
-  cleanupOrphanDetails_();
-  try {sweepExpiredStock536_();} catch (error) {console.error(error.message);}
-}
 function syncOrdersNow(){
  requireAdminWrites_();
  cleanupOrphanDetails_();
  SpreadsheetApp.getActiveSpreadsheet().toast('同步完成，請查看明細','MaoDo');
 }
-function showOrderSyncTime(){SpreadsheetApp.getUi().alert('最後成功核對：'+(PropertiesService.getScriptProperties().getProperty('ORDER_SYNC_LAST')||'尚未核對'))}
+function showOrderSyncTime(){requireAdmin_();SpreadsheetApp.getUi().alert('最後成功核對：'+(PropertiesService.getScriptProperties().getProperty('ORDER_SYNC_LAST')||'尚未核對'))}
 function checkOrderConsistency(){
+ requireAdmin_();
  const lock=LockService.getScriptLock();lock.waitLock(20000);let msg;
  try{const b=SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('ORDER_SHEET_ID')),h=b.getSheetByName('訂單總表'),d=b.getSheetByName('訂單明細');const hs=orderHeads_(b).flatMap(orderRows_),ds=d.getLastRow()>1?d.getRange(2,1,d.getLastRow()-1,8).getValues():[];const map=new Map();ds.forEach(r=>{const k=String(r[0]),v=map.get(k)||[0,0];v[0]+=Number(r[5]);v[1]+=Number(r[7]);map.set(k,v)});const issues=[];hs.filter(r=>r[1]).forEach(r=>{const k=String(r[1]),v=map.get(k);if(!v||v[0]!==Number(r[4])||Math.abs(v[1]-Number(r[5]))>0.005)issues.push(k);map.delete(k)});msg=issues.length||map.size?'需檢查：'+[...issues,...map.keys()].join('、'):'訂單件數與金額核對一致';}finally{lock.releaseLock()}SpreadsheetApp.getUi().alert(msg);
 }
@@ -386,6 +541,7 @@ function publicStockCatalogRows_(productId) {
     ix[name] = headers.indexOf(name);
     if (ix[name] < 0) throw Error('Missing catalogue field');
   }
+  ix['群組價格']=headers.indexOf('群組價格');
   return {rows, ix};
 }
 
@@ -396,12 +552,13 @@ function publicStockGet_() {
   const {rows, ix} = publicStockCatalogRows_(props.getProperty('PRODUCT_SHEET_ID'));
   const fresh=freshOrderHeaders536_(book);
   const snapshot=publicStockSnapshot_(config,book,fresh.rows,rows,ix,fresh);
-  return {ok:true,version:PUBLIC_STOCK_VERSION_,release:'V539.17',available:[...snapshot.available],shared:[...snapshot.links]
+  return {ok:true,version:PUBLIC_STOCK_VERSION_,release:RELEASE_53919_,available:[...snapshot.available],shared:[...snapshot.links]
     .map(([sku,{pool,factor}])=>[sku,pool.id,factor,pool.available]),mixed:[...snapshot.mixed].map(([sku,p])=>[sku,p.factor,p.members])};
 }
 
 // Run from the project editor after configuration to create the reservation tab once.
 function setupPublicStock() {
+  requireAdminWrites_();
   const props = PropertiesService.getScriptProperties();
   const config = publicStockConfig_(props);
   publicStockSource_(config.sourceId);
@@ -437,7 +594,7 @@ function requireAdminWrites_() {
 
 function inventoryVersion53917() { requireAdmin_(); return '正式後台 V539.17'; }
 function adminSettings() {
-  return {email: requireAdmin_(), version: '正式後台 V539.17',
+  return {email: requireAdmin_(), version: '正式後台 '+RELEASE_53919_, batchAddEnabled:true, sourceFingerprint:RELEASE_SOURCE_FINGERPRINT_, sourceFingerprintMethod:RELEASE_SOURCE_FINGERPRINT_METHOD_,
     writable: PropertiesService.getScriptProperties().getProperty('PRODUCTION_ADMIN_WRITES') === 'yes',
     archive: PropertiesService.getScriptProperties().getProperty('ORDER_ARCHIVE_ENABLED') === 'yes',...storeSettings53915_()};
 }
@@ -507,23 +664,29 @@ function saveOrder(id,draft,revision){
 function productBook_(){const p=PropertiesService.getScriptProperties(),id=p.getProperty('PRODUCT_SHEET_ID');if(!id||id===p.getProperty('ORDER_SHEET_ID'))throw Error('商品表設定錯誤');return SpreadsheetApp.openById(id)}
 const PRODUCT_HEADER_='商品編號|品牌|大分類|商品名稱|上架狀態|規格|群組價格|圖片網址|商品介紹|排序|商品群組|選項名稱';
 function productTabs_(b){const s=b.getSheetByName('目錄');if(!s)throw Error('缺少目錄');return [...new Set(s.getRange(1,1,s.getLastRow(),1).getDisplayValues().flat().map(x=>x.trim()).filter(Boolean))].map(n=>b.getSheetByName(n)||b.getSheetByName(n+' ')).filter(s=>s&&s.getRange(1,1,1,12).getDisplayValues()[0].join('|')===PRODUCT_HEADER_)}
-function listProductsRaw534_(){requireAdmin_();const b=productBook_(),dir=b.getSheetByName('目錄'),names=[...new Set(dir.getRange(1,1,Math.max(1,dir.getLastRow()),1).getDisplayValues().flat().map(x=>x.trim()).filter(Boolean))],tabs=new Set(b.getSheets().map(s=>s.getName())),valid=names.map(n=>tabs.has(n)?n:tabs.has(n+' ')?n+' ':null).filter(Boolean),out=[];if(!valid.length)return out;const metadata=productMetadata_(b),shippingSettings=PropertiesService.getScriptProperties().getProperties();const ranges=valid.map(n=>"'"+n.replace(/'/g,"''")+"'!A:N"),result=Sheets.Spreadsheets.Values.batchGet(b.getId(),{ranges,valueRenderOption:'FORMATTED_VALUE'});for(let j=0;j<valid.length;j++){const rows=result.valueRanges[j].values||[];if(!rows.length||rows[0].slice(0,12).join('|')!==PRODUCT_HEADER_)throw Error('品牌欄位不符：'+valid[j]);const expiry=rows[0][12]==='有效期限';for(let i=1;i<rows.length;i++){const r=Array.from({length:13},(_,k)=>String(rows[i][k]??''));const m=metadata.get(JSON.stringify([valid[j],r[0]]));if(!r[3]||(m?.deleted&&rows[0][13]!=='新增時間'))continue;out.push({created:String(rows[i][13]||m?.created||''),id:r[0],tab:valid[j],brand:speciesBrand5358_(r[0],r[1],valid[j]),category:r[2],name:r[3],status:r[4],on:r[4]==='上架',spec:r[5],price:r[6],img:r[7],description:r[8],sortOrder:r[9],group:r[10],option:r[11],shippingGrams:Number(shippingSettings['SHIP_G_'+r[0]]||0)||'',expiry:expiry?r[12]:'',revision:JSON.stringify(r)})}}return out}
+function listProductsRaw534_(){requireAdmin_();const b=productBook_(),dir=b.getSheetByName('目錄'),names=[...new Set(dir.getRange(1,1,Math.max(1,dir.getLastRow()),1).getDisplayValues().flat().map(x=>x.trim()).filter(Boolean))],tabs=new Set(b.getSheets().map(s=>s.getName())),valid=names.map(n=>tabs.has(n)?n:tabs.has(n+' ')?n+' ':null).filter(Boolean),out=[];if(!valid.length)return out;const metadata=productMetadata_(b),shippingSettings=shippingWeightState53918_(b);const ranges=valid.map(n=>"'"+n.replace(/'/g,"''")+"'!A:N"),result=Sheets.Spreadsheets.Values.batchGet(b.getId(),{ranges,valueRenderOption:'FORMATTED_VALUE'});for(let j=0;j<valid.length;j++){const rows=result.valueRanges[j].values||[];if(!rows.length||rows[0].slice(0,12).join('|')!==PRODUCT_HEADER_)throw Error('品牌欄位不符：'+valid[j]);const expiry=rows[0][12]==='有效期限';for(let i=1;i<rows.length;i++){const r=Array.from({length:13},(_,k)=>String(rows[i][k]??''));const m=metadata.get(JSON.stringify([valid[j],r[0]]));if(!r[3]||(m?.deleted&&rows[0][13]!=='新增時間'))continue;out.push({created:String(rows[i][13]||m?.created||''),id:r[0],tab:valid[j],brand:speciesBrand5358_(r[0],r[1],valid[j]),category:r[2],name:r[3],status:r[4],on:r[4]==='上架',spec:r[5],price:r[6],img:r[7],description:r[8],sortOrder:r[9],group:r[10],option:r[11],shippingGrams:Number(effectiveShippingGrams53918_(shippingSettings,r[0]))||'',shippingWeightInvalid:effectiveShippingWeightRecord53918_(shippingSettings,r[0]).invalid,expiry:expiry?r[12]:'',revision:JSON.stringify(r)})}}return out}
 function saveProduct(p){requireAdminWrites_();const lock=LockService.getScriptLock();lock.waitLock(20000);try{const b=productBook_(),s=productTab_(b,p.tab);if(!s)throw Error('品牌分頁不符');const rows=s.getRange(1,1,Math.max(1,s.getLastRow()),13).getDisplayValues();const hits=rows.map((r,i)=>r[0]===p.id&&JSON.stringify(r.slice(0,13))===p.revision?i+1:0).filter(Boolean);if(hits.length!==1)throw Error('商品已變更，請重新整理');const n=hits[0];if(!p.name||!p.category||!['上架','預購','下架','隱藏'].includes(p.status)||!/^\d+(\.\d{1,2})?$/.test(String(p.price)))throw Error('商品欄位不符');const vals=[p.category,p.name,p.status,p.spec,String(p.price),p.img,p.description,p.group,p.option];if(vals.some(x=>typeof x!=='string'||/^\s*=/.test(x)||x.length>10000))throw Error('欄位格式不符');if(p.img&&!/^https:\/\//.test(p.img))throw Error('圖片須為 HTTPS');if(p.expiry&&!/^\d{4}-\d{2}-\d{2}$/.test(p.expiry))throw Error('效期格式不符');if(rows[0][12]&&rows[0][12]!=='有效期限')throw Error('M 欄已有其他用途');const cell=x=>({userEnteredValue:{stringValue:x}}),req=(col,v)=>({updateCells:{start:{sheetId:s.getSheetId(),rowIndex:n-1,columnIndex:col},rows:[{values:v}],fields:'userEnteredValue'}});const sortOrder=String(p.sortOrder??'').trim();if(p.sortOrder!==undefined&&!/^\d{1,7}$/.test(sortOrder))throw Error('商品排序請填 0 至 9999999 的整數');
-const weight=validateShippingGrams53917_(p.shippingGrams),shippingProps=PropertiesService.getScriptProperties(),weightKey='SHIP_G_'+p.id;
-if(p.shippingGrams!==undefined&&p.originalShippingGrams!==undefined&&String(p.originalShippingGrams)!==(shippingProps.getProperty(weightKey)||''))throw Error('配送重量已變更，請重新整理商品後再編輯');
-keepStockIdentity53915_(p.id,rows[n-1][1],rows[n-1][3],rows[n-1][5],p.name,p.spec);const requests=[req(2,vals.slice(0,4).map(cell).concat([{userEnteredValue:{numberValue:Number(p.price)}}],vals.slice(5,7).map(cell))),req(10,vals.slice(7).map(cell)),req(12,[cell(p.expiry||'')])];if(p.sortOrder!==undefined)requests.push(req(9,[{userEnteredValue:{numberValue:Number(sortOrder)}}]));if(!rows[0][12])requests.push({updateCells:{start:{sheetId:s.getSheetId(),rowIndex:0,columnIndex:12},rows:[{values:[cell('有效期限')]}],fields:'userEnteredValue'}});Sheets.Spreadsheets.batchUpdate({requests},b.getId());if(p.shippingGrams!==undefined){if(weight)shippingProps.setProperty(weightKey,weight);else shippingProps.deleteProperty(weightKey);}invalidateStock536_();return true}finally{lock.releaseLock()}}
+const weight=canonicalShippingGrams53918_(p.shippingGrams),shippingState=p.shippingGrams===undefined?null:shippingWeightState53918_(b);
+if(shippingState&&(p.originalShippingGrams===undefined||String(p.originalShippingGrams)!==effectiveShippingGrams53918_(shippingState,p.id)))throw Error('配送重量已變更，請重新整理商品後再編輯');
+keepStockIdentity53915_(p.id,rows[n-1][1],rows[n-1][3],rows[n-1][5],p.name,p.spec);const requests=[req(2,vals.slice(0,4).map(cell).concat([{userEnteredValue:{numberValue:Number(p.price)}}],vals.slice(5,7).map(cell))),req(10,vals.slice(7).map(cell)),req(12,[cell(p.expiry||'')])];if(p.sortOrder!==undefined)requests.push(req(9,[{userEnteredValue:{numberValue:Number(sortOrder)}}]));if(!rows[0][12])requests.push({updateCells:{start:{sheetId:s.getSheetId(),rowIndex:0,columnIndex:12},rows:[{values:[cell('有效期限')]}],fields:'userEnteredValue'}});if(shippingState)requests.push(...shippingWeightRequests53918_(b,new Map([[p.id,weight]]),shippingState));try{Sheets.Spreadsheets.batchUpdate({requests},b.getId());}finally{invalidateStock536_();}return true}finally{lock.releaseLock()}}
 
 
 function productBrands(){requireAdmin_();return productTabs_(productBook_()).map(s=>({tab:s.getName(),brand:s.getRange(2,2).getDisplayValue()||s.getName().trim()}))}
 
 function uploadProductImage(data){requireAdminWrites_();const token=PropertiesService.getScriptProperties().getProperty('MAODO_GITHUB_TOKEN');if(!token)throw Error('尚未設定圖片授權');if(typeof data!=='string'||data.length>5500000)throw Error('圖片過大');const bytes=Utilities.base64Decode(data);if(bytes.length<12||bytes.length>4000000||(bytes[0]&255)!==255||(bytes[1]&255)!==216||(bytes[2]&255)!==255)throw Error('僅接受 JPEG');const path='images/products/'+Utilities.getUuid()+'.jpg';const res=UrlFetchApp.fetch('https://api.github.com/repos/maodocity/MaoDo/contents/'+path,{method:'put',contentType:'application/json',headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json'},payload:JSON.stringify({message:'Add MaoDo product image',content:data,branch:'main'}),muteHttpExceptions:true});if(res.getResponseCode()!==201)throw Error('圖片上傳失敗 HTTP '+res.getResponseCode());return 'https://raw.githubusercontent.com/maodocity/MaoDo/main/'+path}
 
+function reservedProductTab53918_(name){
+  const n=String(name).trim().toLowerCase();
+  return ['目錄','網站同步','分類管理','商品管理紀錄','商品回收桶','商品詳情圖片','商城可見性',
+    '商品批次新增摘要','官網配送重量','商品退役編號','商品批次處理狀態','V530_TEST_ONLY']
+    .some(value=>value.toLowerCase()===n);
+}
 function cleanName_(v){v=String(v||'').trim();if(!v||v.length>70||/[\[\]:*?\/\\]/.test(v)||/^\s*[=+@-]/.test(v))throw Error('名稱格式不符');return v}
 function catalogMeta(){requireAdmin_();return catalogMetaFast_(productBook_())}
 function catalogMetaFast_(b){const dir=b.getSheetByName('目錄'),rows=dir.getRange(1,1,Math.max(1,dir.getLastRow()),3).getDisplayValues(),tabs=new Set(b.getSheets().map(s=>s.getName())),names=[...new Set(rows.map(r=>r[0].trim()).filter(Boolean))].map(n=>tabs.has(n)?n:tabs.has(n+' ')?n+' ':null).filter(Boolean),cats=new Set(),brands=[];const ranges=names.map(n=>"'"+n.replace(/'/g,"''")+"'!A:D");if(ranges.length){const result=Sheets.Spreadsheets.Values.batchGet(b.getId(),{ranges,valueRenderOption:'FORMATTED_VALUE'});result.valueRanges.forEach((v,i)=>{const r=v.values||[];if(r[0]?.[0]!=='商品編號')return;const tab=names[i];brands.push({tab,brand:speciesBrand5358_(r.slice(1).find(x=>x[0])?.[0]||'',PropertiesService.getScriptProperties().getProperty('BRAND_LABEL_'+b.getSheetByName(tab).getSheetId())||r.slice(1).find(x=>x[1])?.[1]||tab.trim(),tab),img:rows.find(x=>x[0].trim()===tab.trim())?.[2]||''});r.slice(1).forEach(x=>{if(x[2])cats.add(x[2])})})}const c=b.getSheetByName('分類管理');const ordered=c?c.getDataRange().getDisplayValues().slice(1).map(r=>r[0]).filter(Boolean):[];return {brands,categories:[...new Set([...ordered,...[...cats].sort()])]}}
 function addCategory(name){requireAdminWrites_();name=cleanName_(name);const l=LockService.getScriptLock();l.waitLock(20000);try{const b=productBook_();if(catalogMetaFast_(b).categories.includes(name))throw Error('分類已存在');let s=b.getSheetByName('分類管理');if(!s){s=b.insertSheet('分類管理');s.getRange('A1').setValue('分類名稱')}s.appendRow([name]);return true}finally{l.releaseLock()}}
 function renameCategory(oldName,newName){requireAdminWrites_();newName=cleanName_(newName);const l=LockService.getScriptLock();l.waitLock(20000);try{const b=productBook_(),m=catalogMetaFast_(b);if(trashUses_(b,2,oldName))throw Error('請先處理回收桶中使用此分類的商品');if(!m.categories.includes(oldName)||m.categories.includes(newName))throw Error('分類不存在或名稱重複');let s=b.getSheetByName('分類管理');if(!s){s=b.insertSheet('分類管理');s.getRange('A1').setValue('分類名稱')}const req=[];for(const t of productTabs_(b).concat([s])){const col=t===s?0:2;req.push({findReplace:{find:oldName,replacement:newName,matchEntireCell:true,matchCase:true,range:{sheetId:t.getSheetId(),startRowIndex:1,endRowIndex:t.getMaxRows(),startColumnIndex:col,endColumnIndex:col+1}}})}Sheets.Spreadsheets.batchUpdate({requests:req},b.getId());if(!catalogMetaFast_(b).categories.includes(newName))s.appendRow([newName]);return true}finally{l.releaseLock()}}
-function addBrand(name,img){requireAdminWrites_();name=cleanName_(name);img=String(img||'');if(img&&!/^https:\/\//.test(img))throw Error('圖片網址錯誤');const l=LockService.getScriptLock();l.waitLock(20000);try{const b=productBook_(),dir=b.getSheetByName('目錄');if(b.getSheets().some(s=>s.getName().trim().toLowerCase()===name.toLowerCase())||['分類管理','V530_TEST_ONLY'].includes(name))throw Error('品牌名稱重複或保留');const prefixes=new Set(productTabs_(b).flatMap(s=>[s.getRange('A2').getFormula(),...s.getRange(2,1,Math.max(1,s.getLastRow()-1),1).getDisplayValues().flat()]).flatMap(x=>x.match(/M\d+(?=-)/g)||[]));let k=1;while(prefixes.has('M'+String(k).padStart(2,'0')))k++;const prefix='M'+String(k).padStart(2,'0');const id=Math.max(...b.getSheets().map(s=>s.getSheetId()).filter(x=>x<2000000000),530001)+1;const row=dir.getLastRow();if(row>=dir.getMaxRows())throw Error('目錄空間不足');const cell=x=>({userEnteredValue:{stringValue:x}}),formula=x=>({userEnteredValue:{formulaValue:x}});const put=(sid,r,c,v)=>({updateCells:{start:{sheetId:sid,rowIndex:r,columnIndex:c},rows:[{values:v}],fields:'userEnteredValue'}});Sheets.Spreadsheets.batchUpdate({requests:[{addSheet:{properties:{sheetId:id,title:name,gridProperties:{rowCount:1000,columnCount:25,frozenRowCount:1}}}},put(id,0,0,PRODUCT_HEADER_.split('|').concat(['有效期限']).map(cell)),put(id,1,0,[formula('=ARRAYFORMULA(IF(D2:D="","","'+prefix+'-"&TEXT(ROW(D2:D)-1,"0000")))'),cell(name)]),put(id,1,9,[formula('=ARRAYFORMULA(IF(D2:D="","",ROW(D2:D)-1))')]),{setDataValidation:{range:{sheetId:id,startRowIndex:1,endRowIndex:1000,startColumnIndex:4,endColumnIndex:5},rule:{condition:{type:'ONE_OF_LIST',values:['上架','預購','下架','隱藏'].map(x=>({userEnteredValue:x}))},strict:true,showCustomUi:true}}},put(dir.getSheetId(),row,0,[formula('=HYPERLINK("#gid='+id+'","'+name.replace(/"/g,'""')+'")'),formula('=IF(C'+(row+1)+'="","",IMAGE(C'+(row+1)+'))'),cell(img)])]},b.getId());return true}finally{l.releaseLock()}}
+function addBrand(name,img){requireAdminWrites_();name=cleanName_(name);img=String(img||'');if(img&&!/^https:\/\//.test(img))throw Error('圖片網址錯誤');const l=LockService.getScriptLock();l.waitLock(20000);try{const b=productBook_(),dir=b.getSheetByName('目錄');if(b.getSheets().some(s=>s.getName().trim().toLowerCase()===name.toLowerCase())||reservedProductTab53918_(name))throw Error('品牌名稱重複或保留');const prefixes=new Set(productTabs_(b).flatMap(s=>[s.getRange('A2').getFormula(),...s.getRange(2,1,Math.max(1,s.getLastRow()-1),1).getDisplayValues().flat()]).flatMap(x=>x.match(/M\d+(?=-)/g)||[]));let k=1;while(prefixes.has('M'+String(k).padStart(2,'0')))k++;const prefix='M'+String(k).padStart(2,'0');const id=Math.max(...b.getSheets().map(s=>s.getSheetId()).filter(x=>x<2000000000),530001)+1;const row=dir.getLastRow();if(row>=dir.getMaxRows())throw Error('目錄空間不足');const cell=x=>({userEnteredValue:{stringValue:x}}),formula=x=>({userEnteredValue:{formulaValue:x}});const put=(sid,r,c,v)=>({updateCells:{start:{sheetId:sid,rowIndex:r,columnIndex:c},rows:[{values:v}],fields:'userEnteredValue'}});Sheets.Spreadsheets.batchUpdate({requests:[{addSheet:{properties:{sheetId:id,title:name,gridProperties:{rowCount:1000,columnCount:25,frozenRowCount:1}}}},put(id,0,0,PRODUCT_HEADER_.split('|').concat(['有效期限']).map(cell)),put(id,1,0,[formula('=ARRAYFORMULA(IF(D2:D="","","'+prefix+'-"&TEXT(ROW(D2:D)-1,"0000")))'),cell(name)]),put(id,1,9,[formula('=ARRAYFORMULA(IF(D2:D="","",ROW(D2:D)-1))')]),{setDataValidation:{range:{sheetId:id,startRowIndex:1,endRowIndex:1000,startColumnIndex:4,endColumnIndex:5},rule:{condition:{type:'ONE_OF_LIST',values:['上架','預購','下架','隱藏'].map(x=>({userEnteredValue:x}))},strict:true,showCustomUi:true}}},put(dir.getSheetId(),row,0,[formula('=HYPERLINK("#gid='+id+'","'+name.replace(/"/g,'""')+'")'),formula('=IF(C'+(row+1)+'="","",IMAGE(C'+(row+1)+'))'),cell(img)])]},b.getId());return true}finally{l.releaseLock()}}
 function setBrandImage(tab,img){requireAdminWrites_();if(!/^https:\/\//.test(img))throw Error('圖片網址錯誤');const l=LockService.getScriptLock();l.waitLock(20000);try{const b=productBook_(),s=b.getSheetByName('目錄'),rows=s.getRange(1,1,s.getLastRow(),1).getDisplayValues();const hits=rows.map((r,i)=>r[0].trim()===tab.trim()?i+1:0).filter(Boolean);if(hits.length!==1)throw Error('品牌不唯一');let n=hits[0];s.getRange(n,3).setValue(img);s.getRange(n,2).setFormula('=IF(C'+n+'="","",IMAGE(C'+n+'))');return true}finally{l.releaseLock()}}
 
 function productMetaSheet_(b){let s=b.getSheetByName('商品管理紀錄');if(!s){s=b.insertSheet('商品管理紀錄');s.appendRow(['品牌分頁','商品編號','新增時間','刪除時間'])}if(s.getRange(1,1,1,4).getDisplayValues()[0].join('|')!=='品牌分頁|商品編號|新增時間|刪除時間')throw Error('商品管理紀錄格式不符');return s}
@@ -588,10 +751,10 @@ function fixed_(book, sheet) {
 
 function migrateProducts(){return productLock_(b=>{for(const s of productTabs_(b)){try{fixed_(b,s)}catch(e){throw Error('初始化失敗：'+s.getName()+'；'+e.message)}}return true})}
 function fixedRow_(s){const rows=s.getRange(2,4,Math.max(1,s.getLastRow()-1),1).getDisplayValues();const i=rows.findIndex(r=>!r[0]);return i>=0?i+2:rows.length+2}
-function addProduct(p){const weight=validateShippingGrams53917_(p.shippingGrams);return productLock_(b=>{const s=productTab_(b,p.tab);if(!s)throw Error('品牌不存在');fixed_(b,s);if(!p.name||!p.category||!['上架','預購','下架','隱藏'].includes(p.status)||!/^\d+(\.\d{1,2})?$/.test(String(p.price)))throw Error('商品欄位不符');if(p.img&&!/^https:\/\//.test(p.img))throw Error('圖片網址錯誤');if(p.expiry&&!/^\d{4}-\d{2}-\d{2}$/.test(p.expiry))throw Error('效期格式錯誤');const props=PropertiesService.getScriptProperties(),key='SKU_FIXED_'+s.getSheetId(),seq=JSON.parse(props.getProperty(key)||'null');if(!seq)throw Error('缺少固定編號序列');const id=seq.prefix+'-'+String(seq.next).padStart(4,'0'),order=seq.next++;props.setProperty(key,JSON.stringify(seq));const n=fixedRow_(s);if(n>s.getMaxRows())s.insertRowsAfter(s.getMaxRows(),1);Sheets.Spreadsheets.batchUpdate({requests:[writeRows_(s,n-1,0,[[id,PropertiesService.getScriptProperties().getProperty('BRAND_LABEL_'+s.getSheetId())||s.getName().trim(),p.category,p.name,p.status,p.spec,Number(p.price),p.img,p.description,order,p.group,p.option,p.expiry,new Date().toISOString()]])]},b.getId());if(weight)props.setProperty('SHIP_G_'+id,weight);return true})}
+function addProduct(p){const weight=canonicalShippingGrams53918_(p.shippingGrams);return productLock_(b=>{const s=productTab_(b,p.tab);if(!s)throw Error('品牌不存在');fixed_(b,s);if(!p.name||!p.category||!['上架','預購','下架','隱藏'].includes(p.status)||!/^\d+(\.\d{1,2})?$/.test(String(p.price)))throw Error('商品欄位不符');if(p.img&&!/^https:\/\//.test(p.img))throw Error('圖片網址錯誤');if(p.expiry&&!/^\d{4}-\d{2}-\d{2}$/.test(p.expiry))throw Error('效期格式錯誤');const props=PropertiesService.getScriptProperties(),key='SKU_FIXED_'+s.getSheetId(),seq=JSON.parse(props.getProperty(key)||'null');if(!seq)throw Error('缺少固定編號序列');const id=seq.prefix+'-'+String(seq.next).padStart(4,'0'),used=new Set();productBatchReceipt53918_(b,null,null,0,used);assertProductBatchSkus53918_(b,[{skus:[id]}],1,used);const order=seq.next++;props.setProperty(key,JSON.stringify(seq));const n=fixedRow_(s);if(n>s.getMaxRows())s.insertRowsAfter(s.getMaxRows(),1);const shippingState=shippingWeightState53918_(b);if(shippingState.overrides.has(id)||Object.prototype.hasOwnProperty.call(shippingState.legacy,'SHIP_G_'+id))throw Error('商品編號已有配送重量紀錄，請核對編號序列');const requests=[writeRows_(s,n-1,0,[[id,PropertiesService.getScriptProperties().getProperty('BRAND_LABEL_'+s.getSheetId())||s.getName().trim(),p.category,p.name,p.status,p.spec,Number(p.price),p.img,p.description,order,p.group,p.option,p.expiry,new Date().toISOString()]])];if(weight)requests.push(...shippingWeightRequests53918_(b,new Map([[id,weight]]),shippingState,true));try{Sheets.Spreadsheets.batchUpdate({requests},b.getId());}finally{invalidateStock536_();}return true})}
 function deleteProduct(p){updateProductFieldsBatch_([{tab:p.tab,id:p.id,revision:p.revision,trash:true}]);return true;}
 function listTrash(){requireAdmin_();const s=productBook_().getSheetByName('商品回收桶');return s?s.getDataRange().getDisplayValues().slice(1).filter(r=>r[0]).map(r=>({key:r[0],tab:r[1],deleted:r[2],product:JSON.parse(r[3])})):[]}
-function changeTrash(key,action){return productLock_(b=>{const t=bin_(b),rows=t.getDataRange().getDisplayValues(),i=rows.findIndex((r,j)=>j>0&&r[0]===key);if(action==='clear')throw Error('請使用批次永久刪除');if(i<1)throw Error('回收紀錄不存在');const req=[];if(action==='restore'){const s=productTab_(b,rows[i][1]);if(!s)throw Error('品牌不存在');fixed_(b,s);const v=JSON.parse(rows[i][3]);if(s.getRange(2,1,Math.max(1,s.getLastRow()-1),1).getDisplayValues().flat().includes(v[0]))throw Error('編號重複');const n=fixedRow_(s);if(n>s.getMaxRows())s.insertRowsAfter(s.getMaxRows(),1);req.push(writeRows_(s,n-1,0,[v]))}else if(action!=='purge')throw Error('操作不符');if(action==='purge')ensureNoPublicReservation_(JSON.parse(rows[i][3])[0]);req.push({deleteDimension:{range:{sheetId:t.getSheetId(),dimension:'ROWS',startIndex:i,endIndex:i+1}}});Sheets.Spreadsheets.batchUpdate({requests:req},b.getId());return true})}
+function changeTrash(key,action){return productLock_(b=>{const t=bin_(b),rows=t.getDataRange().getDisplayValues(),i=rows.findIndex((r,j)=>j>0&&r[0]===key);if(action==='clear')throw Error('請使用批次永久刪除');if(i<1)throw Error('回收紀錄不存在');const req=[];if(action==='restore'){const s=productTab_(b,rows[i][1]);if(!s)throw Error('品牌不存在');fixed_(b,s);const v=JSON.parse(rows[i][3]);if(!Array.isArray(v)||!canonicalWeightSku53918_(v[0])||typeof v[3]!=='string'||!v[3].trim())throw Error('回收商品資料不完整，請管理員核對');if(retiredSkuState53918_(b).ids.has(String(v[0]).trim().toUpperCase()))throw Error('此商品已永久退役，請管理員核對');assertRestoreSkuInactive53918_(b,v[0]);if(s.getRange(2,1,Math.max(1,s.getLastRow()-1),1).getDisplayValues().flat().includes(v[0]))throw Error('編號重複');const n=fixedRow_(s);if(n>s.getMaxRows())s.insertRowsAfter(s.getMaxRows(),1);req.push(writeRows_(s,n-1,0,[v]))}else if(action!=='purge')throw Error('操作不符');if(action==='purge'){const sku=JSON.parse(rows[i][3])[0];ensureNoPublicReservation_(sku);req.push(...retiredSkuRequests53918_(b,sku));}req.push({deleteDimension:{range:{sheetId:t.getSheetId(),dimension:'ROWS',startIndex:i,endIndex:i+1}}});try{Sheets.Spreadsheets.batchUpdate({requests:req},b.getId());}finally{invalidateStock536_();}return true})}
 function productTab_(b,tab){const d=b.getSheetByName('目錄'),s=b.getSheetByName(tab);return s&&d.getRange(1,1,Math.max(1,d.getLastRow()),1).getDisplayValues().some(r=>r[0].trim()===tab.trim())&&s.getRange(1,1,1,12).getDisplayValues()[0].join('|')===PRODUCT_HEADER_?s:null}
 function manageCatalogItem(kind,action,key,value){return productLock_(b=>{const m=catalogMetaFast_(b),dir=b.getSheetByName('目錄'),c=b.getSheetByName('分類管理');if(kind==='category'){if(!m.categories.includes(key))throw Error('分類不存在');let names=m.categories.slice(),i=names.indexOf(key);if(action==='delete'){const used=productTabs_(b).some(s=>s.getRange(2,3,Math.max(1,s.getLastRow()-1),1).getDisplayValues().some(r=>r[0]===key));if(used||trashUses_(b,2,key))throw Error('仍有商品或回收桶紀錄使用此分類');names.splice(i,1)}else if(action==='up'||action==='down'){const j=i+(action==='up'?-1:1);if(j<0||j>=names.length)return m;[names[i],names[j]]=[names[j],names[i]]}else throw Error('操作不符');const t=c||b.insertSheet('分類管理');t.getRange(1,1,Math.max(t.getLastRow(),names.length+1),1).setValues([['分類名稱'],...names.map(x=>[x]),...Array.from({length:Math.max(0,t.getLastRow()-names.length-1)},()=>[''])]);}else if(kind==='brand'){const s=productTab_(b,key);if(!s)throw Error('品牌不存在');const rows=dir.getRange(1,1,dir.getLastRow(),3).getDisplayValues(),i=rows.findIndex(r=>r[0].trim()===key.trim());if(i<0)throw Error('目錄不存在');if(action==='delete'){if(s.getRange(2,4,Math.max(1,s.getLastRow()-1),1).getDisplayValues().some(r=>r[0])||trashUses_(b,-1,key))throw Error('仍有商品或回收桶紀錄');throw Error('品牌實體刪除需先確認網站同步公式，暫不開放')}else if(action==='up'||action==='down'){const j=m.brands.findIndex(x=>x.tab===key)+(action==='up'?-1:1);if(j<0||j>=m.brands.length)return m;const k=rows.findIndex(r=>r[0].trim()===m.brands[j].tab.trim());const formula=(t,n)=>({userEnteredValue:{formulaValue:'=HYPERLINK("#gid='+b.getSheetByName(t.tab).getSheetId()+'","'+t.tab.trim().replace(/"/g,'""')+'")'}});const make=(t,n)=>({updateCells:{start:{sheetId:dir.getSheetId(),rowIndex:n,columnIndex:0},rows:[{values:[formula(t,n),{userEnteredValue:{formulaValue:'=IF(C'+(n+1)+'="","",IMAGE(C'+(n+1)+'))'}},valueCell_(t.img)]}],fields:'userEnteredValue'}});Sheets.Spreadsheets.batchUpdate({requests:[make(m.brands[j],i),make(m.brands.find(x=>x.tab===key),k)]},b.getId())}else throw Error('品牌更名涉及網站同步公式，暫不開放')}else throw Error('類型不符');SpreadsheetApp.flush();return catalogMetaFast_(b)})}
 function trashUses_(b,col,key){const t=b.getSheetByName('商品回收桶');return !!t&&t.getDataRange().getDisplayValues().slice(1).some(r=>r[0]&&(col<0?r[1]===key:JSON.parse(r[3])[col]===key))}
@@ -603,7 +766,7 @@ function reorderCatalog(kind,previous,next){return productLock_(b=>{
  SpreadsheetApp.flush();CacheService.getScriptCache().remove('maoDo:storefront-brands:53917');return catalogMetaFast_(b);
 })}
 
-function setProductStatus(p,status){return productLock_(b=>{if(!['上架','預購','下架','隱藏'].includes(status))throw Error('狀態不符');const s=productTab_(b,p.tab);if(!s)throw Error('品牌不存在');const rows=s.getRange(2,1,Math.max(1,s.getLastRow()-1),13).getDisplayValues();const hits=rows.map((r,i)=>r[0]===p.id&&r[3]?i:-1).filter(i=>i>=0);if(hits.length!==1||JSON.stringify(rows[hits[0]])!==p.revision)throw Error('商品已變更，請重新整理');const n=hits[0];s.getRange(n+2,5).setValue(status);SpreadsheetApp.flush();const updated=s.getRange(n+2,1,1,13).getDisplayValues()[0];return {status:updated[4],revision:JSON.stringify(updated)};})}
+function setProductStatus(p,status){return productLock_(b=>{if(!['上架','預購','下架','隱藏'].includes(status))throw Error('狀態不符');const s=productTab_(b,p.tab);if(!s)throw Error('品牌不存在');const rows=s.getRange(2,1,Math.max(1,s.getLastRow()-1),13).getDisplayValues();const hits=rows.map((r,i)=>r[0]===p.id&&r[3]?i:-1).filter(i=>i>=0);if(hits.length!==1||JSON.stringify(rows[hits[0]])!==p.revision)throw Error('商品已變更，請重新整理');const n=hits[0];try{s.getRange(n+2,5).setValue(status);SpreadsheetApp.flush();}finally{invalidateStock536_();}const updated=s.getRange(n+2,1,1,13).getDisplayValues()[0];return {status:updated[4],revision:JSON.stringify(updated)};})}
 
 function batchProductStatus(items){
   if(!Array.isArray(items))throw Error('批次數量不符');
@@ -613,12 +776,11 @@ function batchEditProducts5397(items){return updateProductFieldsBatch_(items);}
 function batchEditProducts53912(items){return updateProductFieldsBatch_(items,true);}
 function updateProductFieldsBatch_(items,detailed=false){
   return productLock_(book=>{
-    const {requests,trashRows,trashSheets,already,weights}=prepareProductBatch53912_(book,items);
+    const {requests,trashRows,trashSheets,already,weights,shippingState}=prepareProductBatch53912_(book,items);
     for(const sheet of trashSheets)fixed_(book,sheet);
     if(trashRows.length)requests.push(stockAppend_(bin_(book),trashRows));
-    if(requests.length)Sheets.Spreadsheets.batchUpdate({requests},book.getId());
-    if(Object.keys(weights).length)PropertiesService.getScriptProperties().setProperties(weights);
-    if(trashRows.length)invalidateStock536_();
+    if(weights.size)requests.push(...shippingWeightRequests53918_(book,weights,shippingState));
+    if(requests.length)try{Sheets.Spreadsheets.batchUpdate({requests},book.getId());}finally{invalidateStock536_();}
     return detailed?{updated:items.length-trashRows.length-already.length,trashed:trashRows.length,already:already.length}:items.length;
   });
 }
@@ -639,7 +801,7 @@ function prepareProductBatch53912_(book,items){
       groups.get(item.tab).push(item);
     }
     const checkingTrash=items.some(item=>item.trash===true);
-    const weights={},shippingSettings=items.some(item=>Object.prototype.hasOwnProperty.call(item.changes||{},'shippingGrams'))?PropertiesService.getScriptProperties().getProperties():{};
+    const weights=new Map(),shippingState=items.some(item=>Object.prototype.hasOwnProperty.call(item.changes||{},'shippingGrams'))?shippingWeightState53918_(book):null;
     const bin=checkingTrash?book.getSheetByName('商品回收桶'):null;
     const archived=new Set();
     if(bin){
@@ -680,9 +842,8 @@ function prepareProductBatch53912_(book,items){
           }else if(key==='category'&&categories?.has(value)&&value&&!/^\s*=/.test(value)){
             requests.push(writeRows_(sheet,hits[0]+1,2,[[value]]));
           }else if(key==='shippingGrams'&&typeof value==='string'){
-            const weightKey='SHIP_G_'+product.id;
-            if(String(product.originalShippingGrams??'')!==(shippingSettings[weightKey]||'')){conflicts.push(product.id);continue;}
-            weights[weightKey]=validateShippingGrams53917_(value);
+            if(product.originalShippingGrams===undefined||String(product.originalShippingGrams)!==effectiveShippingGrams53918_(shippingState,product.id)||weights.has(product.id)){conflicts.push(product.id);continue;}
+            weights.set(product.id,canonicalShippingGrams53918_(value));
           }else throw Error(product.id+' 的商品欄位不符');
         }
       }
@@ -694,9 +855,10 @@ function prepareProductBatch53912_(book,items){
       for(const id of removing){try{ensureNoPublicReservation_(id,state);}catch(error){blocked.push(id+' '+error.message);}}
       if(blocked.length)throw Error('以下商品暫不能移入垃圾桶：'+blocked.join('；'));
     }
-    return {requests,trashRows,trashSheets,already,weights};
+    return {requests,trashRows,trashSheets,already,weights,shippingState};
 }
-function batchAddProducts(tab,items){return productLock_(b=>batchAddProductsLocked533_(b,tab,items))}
+function rejectProductBatchHold_(){requireAdminWrites_();throw Error('批次新增暫停：請勿重送或拆成單筆，先核對是否已有商品，待新批次流程驗收');}
+function batchAddProducts(tab,items){return rejectProductBatchHold_();}
 function validateBatchProduct5359_(product, meta) {
   if (!product || !product.name || !meta.categories.includes(product.category) ||
       !['上架', '預購', '下架', '隱藏'].includes(product.status) ||
@@ -708,14 +870,17 @@ function validateBatchProduct5359_(product, meta) {
   }
 }
 
-function prepareBatchProducts5359_(book, tab, items, meta) {
+function prepareBatchProducts5359_(book, tab, items, meta, snapshotValues) {
   const brand = meta.brands.find(entry => entry.tab === tab);
   const sheet = productTab_(book, tab);
   if (!brand || !sheet) throw Error('品牌不存在：' + tab);
-  fixed_(book, sheet);
   const props = PropertiesService.getScriptProperties();
   const key = 'SKU_FIXED_' + sheet.getSheetId();
-  const sequence = JSON.parse(props.getProperty(key) || 'null');
+  if(snapshotValues){
+    if(sheet.getMaxColumns()<14||sheet.getRange(1,13,1,2).getDisplayValues()[0].join('|')!=='有效期限|新增時間'||!snapshotValues[key])throw Error('請先由管理員完成固定 SKU 初始化，再確認原批次');
+  }else fixed_(book,sheet);
+  const sequence = JSON.parse((snapshotValues?snapshotValues[key]:props.getProperty(key)) || 'null');
+  if(snapshotValues&&(!sequence||!/^M\d+$/.test(sequence.prefix)||!Number.isSafeInteger(sequence.next)||sequence.next<1||!Number.isSafeInteger(sequence.next+items.length)))throw Error('固定 SKU 序列無法核對');
   if (!sequence) throw Error('缺少固定編號');
   const start = Math.max(2, sheet.getLastRow() + 1);
   const end = start + items.length - 1;
@@ -735,18 +900,20 @@ function prepareBatchProducts5359_(book, tab, items, meta) {
   return {key, sequence: JSON.stringify(sequence), requests, skus: rows.map(row => row[0])};
 }
 
-function writeBatchProducts5359_(book, plans) {
+function writeBatchProducts5359_(book, plans, extraRequests=[]) {
   PropertiesService.getScriptProperties().setProperties(
     Object.fromEntries(plans.map(plan => [plan.key, plan.sequence]))
   );
-  Sheets.Spreadsheets.batchUpdate({requests: plans.flatMap(plan => plan.requests)}, book.getId());
+  try{Sheets.Spreadsheets.batchUpdate({requests: [...plans.flatMap(plan => plan.requests),...extraRequests]}, book.getId());}finally{invalidateStock536_();}
 }
 
 function batchAddProductsLocked533_(book, tab, items) {
   if (!Array.isArray(items) || !items.length || items.length > 200) throw Error('每批限 1 至 200 項');
   const meta = catalogMetaFast_(book);
   items.forEach(item => validateBatchProduct5359_(item, meta));
-  const plan = prepareBatchProducts5359_(book, tab, items, meta);
+  const plan = prepareBatchProducts5359_(book, tab, items, meta),used=new Set();
+  productBatchReceipt53918_(book,null,null,0,used);
+  assertProductBatchSkus53918_(book,[plan],items.length,used);
   writeBatchProducts5359_(book, [plan]);
   return plan.skus;
 }
@@ -758,24 +925,370 @@ function editBrandLabel(tab,oldName,name,img,hidden){return productLock_(b=>{nam
 function batchTrash5347(keys,action){requireAdmin_();if(!Array.isArray(keys)||!keys.length||!['restore','purge'].includes(action))throw Error('操作不符');const results=[];for(const key of [...new Set(keys)]){try{changeTrash(key,action);results.push({key,ok:true})}catch(e){results.push({key,ok:false,error:e.message})}}const failed=results.filter(r=>!r.ok);if(failed.length)throw Error('部分操作未完成：'+failed.map(r=>r.error).join('；')+'，請重新整理確認');return results}
 
 
-function batchAddMixed535(items) {
+function mixedBatchPlans53918_(book,items,snapshotValues) {
+  if (!Array.isArray(items) || !items.length || items.length > 200) throw Error('每批限 1 至 200 項');
+  const meta = catalogMetaFast_(book);
+  const tabs = new Set(meta.brands.map(brand => brand.tab));
+  const groups = new Map();
+  for (const item of items) {
+    validateBatchProduct5359_(item, meta);
+    if (!tabs.has(item.tab)) throw Error('品牌不存在');
+    if (!groups.has(item.tab)) groups.set(item.tab, []);
+    groups.get(item.tab).push(item);
+  }
+  return [...groups].map(([tab, rows]) => prepareBatchProducts5359_(book, tab, rows, meta,snapshotValues));
+}
+// Legacy RPC retained for already-open old admin clients; it cannot identify a replay.
+function batchAddMixed535(items){return rejectProductBatchHold_();}
+function batchAddMixed535_(items) {
   return productLock_(book => {
-    if (!Array.isArray(items) || !items.length || items.length > 200) throw Error('每批限 1 至 200 項');
-    const meta = catalogMetaFast_(book);
-    const tabs = new Set(meta.brands.map(brand => brand.tab));
-    const groups = new Map();
-    for (const item of items) {
-      validateBatchProduct5359_(item, meta);
-      if (!tabs.has(item.tab)) throw Error('品牌不存在');
-      if (!groups.has(item.tab)) groups.set(item.tab, []);
-      groups.get(item.tab).push(item);
-    }
-    const plans = [...groups].map(([tab, rows]) => prepareBatchProducts5359_(book, tab, rows, meta));
-    writeBatchProducts5359_(book, plans);
+    const plans=mixedBatchPlans53918_(book,items),used=new Set();
+    productBatchReceipt53918_(book,null,null,0,used);
+    assertProductBatchSkus53918_(book,plans,items.length,used);
+    writeBatchProducts5359_(book,plans);
     return true;
   });
 }
+const PRODUCT_BATCH_RECEIPT_TAB_53918_='商品批次新增摘要';
+const PRODUCT_BATCH_RECEIPT_HEADER_53918_=['請求識別碼','請求摘要','SKU清單'];
+function validProductBatchId53918_(id) {
+  return typeof id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id);
+}
+function productBatchFields53918_(items) {
+  if(!Array.isArray(items)||!items.length||items.length>200)throw Error('每批限 1 至 200 項');
+  return items.map(item=>{
+    if(!item||typeof item.tab!=='string'||!item.tab.trim())throw Error('品牌不存在');
+    // Static validation before replay; changed live categories must not invalidate an already committed request.
+    validateBatchProduct5359_(item,{categories:[item.category]});
+    return [item.tab,item.category,item.name,item.spec,Number(item.price),item.status];
+  });
+}
+function productBatchReceipt53918_(book,requestId,digest,count,usedSkus=new Set()) {
+  const tab=book.getSheetByName(PRODUCT_BATCH_RECEIPT_TAB_53918_);
+  if(!tab||tab.getLastRow()===0)return null;
+  const rows=readFreshRows536_(book,PRODUCT_BATCH_RECEIPT_TAB_53918_,'A:C',3);
+  if(rows.shift()?.join('|')!==PRODUCT_BATCH_RECEIPT_HEADER_53918_.join('|'))throw Error('商品批次新增紀錄欄位不符，請管理員核對');
+  const seen=new Set();let result=null;
+  for(const row of rows){
+    if(row.every(v=>v===''))continue;
+    const [id,saved,stored]=row,key=String(id).toLowerCase();let skus;
+    try {skus=JSON.parse(String(stored));}catch{throw Error('商品批次新增紀錄無法核對，勿重送');}
+    if(!validProductBatchId53918_(id)||seen.has(key)||typeof saved!=='string'||!/^v1:[A-Za-z0-9_-]{43}=?$/.test(saved)||
+       !Array.isArray(skus)||!skus.length||skus.length>200||new Set(skus).size!==skus.length||skus.some(x=>typeof x!=='string'||!/^M\d+-\d+$/.test(x)))throw Error('商品批次新增紀錄無法核對，勿重送');
+    seen.add(key);
+    for(const sku of skus){const normalized=sku.toUpperCase();if(usedSkus.has(normalized))throw Error('商品批次新增紀錄 SKU 重複，勿重送');usedSkus.add(normalized);}
+    if(!requestId||key!==requestId.toLowerCase())continue;
+    if(saved!==digest||skus.length!==count)throw Error('批次新增識別碼已使用，請勿修改原請求');
+    result={ok:true,requestId,skus};
+  }
+  return result;
+}
+// Permanent identity protection: reserve known SKU references before generating any new item.
+// All reads are under the existing product ScriptLock; no historical rows are changed.
+const RETIRED_SKU_TAB_53918_='商品退役編號';
+const RETIRED_SKU_HEADER_53918_=['商品 SKU','退役時間'];
+function retiredSkuState53918_(book){
+  const tab=book.getSheetByName(RETIRED_SKU_TAB_53918_),ids=new Set();
+  if(!tab||tab.getLastRow()===0)return {tab,ids};
+  const rows=readFreshRows536_(book,RETIRED_SKU_TAB_53918_,'A:B',2);
+  if(rows.shift()?.join('|')!==RETIRED_SKU_HEADER_53918_.join('|'))throw Error('商品退役編號欄位不符，請管理員核對');
+  for(const [sku,stamp] of rows){
+    if(sku===''&&stamp==='')continue;
+    const id=String(sku??'').trim().toUpperCase();
+    if(!id||!stamp||ids.has(id))throw Error('商品退役編號紀錄無法核對，請管理員核對');
+    ids.add(id);
+  }
+  return {tab,ids};
+}
+function retiredSkuRequests53918_(book,sku){
+  const id=String(sku??'').trim().toUpperCase();
+  if(!id)throw Error('商品退役編號不符');
+  let {tab,ids}=retiredSkuState53918_(book);
+  if(ids.has(id))return [];
+  if(!tab){tab=book.insertSheet(RETIRED_SKU_TAB_53918_);SpreadsheetApp.flush();}
+  const requests=[];
+  if(tab.getLastRow()===0)requests.push(writeRows_(tab,0,0,[RETIRED_SKU_HEADER_53918_]));
+  else if(tab.getRange(1,1,1,2).getValues()[0].join('|')!==RETIRED_SKU_HEADER_53918_.join('|'))throw Error('商品退役編號欄位不符，請管理員核對');
+  requests.push(stockAppend_(tab,[[id,new Date().toISOString()]]));return requests;
+}
+function appendHistoricalSkuRefs53918_(productBook,used,snapshot) {
+  for(const id of retiredSkuState53918_(productBook).ids)used.add(id);
+  const add=(value,label)=>{
+    const sku=String(value??'').trim();
+    if(!sku)throw Error(label+' 商品編號缺失，請先核對歷史紀錄');
+    used.add(sku.toUpperCase());
+  };
+  const read=(book,name,header,width,optional=false)=>{
+    const sheet=book.getSheetByName(name);
+    if(!sheet){if(optional)return [];throw Error('歷史商品來源不存在：'+name);}
+    if(sheet.getLastRow()===0){if(optional)return [];throw Error('歷史商品來源空白：'+name);}
+    const rows=readFreshRows536_(book,name,'A:'+String.fromCharCode(64+width),width);
+    if(rows.shift()?.slice(0,header.length).join('|')!==header.join('|'))throw Error('歷史商品欄位不符：'+name);
+    return rows.filter(row=>row.some(v=>v!==''&&v!==null&&v!==undefined&&v!==false));
+  };
+  const orders=snapshot?SpreadsheetApp.openById(snapshot.orderId):orderBookForAdmin_();
+  const detailHeader='訂單編號|商品編號|品牌|商品名稱|規格|數量|單價|小計'.split('|');
+  for(const row of read(orders,'訂單明細',detailHeader,8)){
+    if(!row[0])throw Error('歷史訂單明細不完整');
+    add(row[1],'訂單明細');
+  }
+  for(const row of read(orders,'明細刪除備份',['備份時間',...detailHeader],9,true)){
+    if(!row[1])throw Error('歷史訂單備份不完整');
+    add(row[2],'明細刪除備份');
+  }
+  const ledger=publicStockLedger_(orders);
+  const ledgerRows=readFreshRows536_(orders,ledger.getName(),'A:F',6),ledgerHead=ledgerRows.shift();
+  if(!ledgerHead||ledgerHead.slice(0,4).join('|')!==PUBLIC_STOCK_LEDGER_HEADERS_.join('|')||
+    (ledgerHead.slice(4).some(Boolean)&&ledgerHead.slice(4).join('|')!=='混搭商品編號|配貨品名'))throw Error('歷史保留欄位不符');
+  for(const r of ledgerRows){
+    if(r.every(v=>v===''||v===null||v===undefined||v===false))continue;
+    if(!r[0]||!r[1]||(!r[4]&&r[5]))throw Error('歷史訂單保留紀錄不完整');
+    add(r[1],'訂單保留');if(r[4])add(r[4],'混搭保留');
+  }
+  const stock=SpreadsheetApp.openById(snapshot?snapshot.stockId:publicStockConfig_(PropertiesService.getScriptProperties()).sourceId);
+  for(const row of read(stock,OFFICIAL_STOCK_EXTRA_,OFFICIAL_EXTRA_HEADER_,6,true))add(row[0],'手動庫存');
+  for(const row of read(stock,OFFICIAL_STOCK_LINKS_,OFFICIAL_LINK_HEADER_,3,true)){add(row[0],'共用庫存');add(row[1],'共用庫存');}
+  for(const row of read(stock,OFFICIAL_STOCK_STOPS_,OFFICIAL_STOP_HEADER_,2,true))add(row[0],'停售紀錄');
+  for(const row of read(stock,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_,8,true)){
+    if(!row[0])throw Error('歷史庫存異動紀錄不完整');
+    add(row[2],'庫存異動');
+  }
+  for(const row of read(stock,SHIPMENT_TAB_536_,SHIPMENT_HEADER_536_,4,true)){
+    let marker;try{marker=JSON.parse(String(row[2]));}catch{throw Error('歷史出貨扣帳紀錄無法核對');}
+    if(!row[0]||!Array.isArray(marker?.items)||!marker.items.length||!Array.isArray(marker?.batches)||!marker.batches.length)throw Error('歷史出貨扣帳紀錄不完整');
+    for(const line of marker.items){if(!Array.isArray(line))throw Error('歷史出貨品項格式不符');add(line[0],'出貨品項');}
+    for(const line of marker.batches){if(!Array.isArray(line))throw Error('歷史出貨批次格式不符');add(line[0],'出貨批次');}
+  }
+  for(const key of Object.keys(snapshot?snapshot.values:PropertiesService.getScriptProperties().getProperties())){
+    if(key.startsWith('SHIP_G_'))add(key.slice(7),'歷史配送重量');
+    if(key.startsWith('STOCK_SOURCE_'))add(key.slice(13),'庫存來源');
+  }
+  for(const sku of shippingWeightState53918_(productBook).overrides.keys())add(sku,'配送重量紀錄');
+  const detailMedia=productBook.getSheetByName(DETAIL_MEDIA_TAB_);
+  if(detailMedia&&detailMedia.getLastRow()>0){
+    const rows=read(productBook,DETAIL_MEDIA_TAB_,DETAIL_MEDIA_HEADER_,2,true);
+    for(const row of rows){
+      if(!row[0])throw Error('歷史商品詳情紀錄不完整');
+      if(!String(row[0]).startsWith('group:'))add(row[0],'商品詳情紀錄');
+    }
+  }
+}
+// Restoring an existing trash identity is allowed; an already-active SKU in any
+// authoritative brand sheet is not. Do not consult derived sync/history for restoration.
+function authoritativeSkuCounts53918_(book,skus){
+  const directory=book.getSheetByName('目錄');
+  if(!directory)throw Error('品牌目錄不存在');
+  const names=new Set(directory.getRange(1,1,Math.max(1,directory.getLastRow()),1).getDisplayValues().flat().map(v=>v.trim()).filter(Boolean));
+  // A real SKU-brand sheet is directory-listed, or an orphan non-system SKU-header sheet.
+  // The detail-media sheet also starts with 商品編號 but is not a product row table.
+  const tabs=book.getSheets().filter(s=>s.getName()!=='網站同步'&&(names.has(s.getName().trim())||(!reservedProductTab53918_(s.getName())&&s.getRange(1,1).getDisplayValue()==='商品編號')));
+  if(!tabs.length)throw Error('商品資料表不存在');
+  const response=Sheets.Spreadsheets.Values.batchGet(book.getId(),{ranges:tabs.map(t=>sheetsRange536_(t.getName(),'A:D')),valueRenderOption:'FORMATTED_VALUE'});
+  if(response.valueRanges?.length!==tabs.length)throw Error('商品編號讀取不全');
+  const counts=new Map([...skus].map(sku=>[String(sku).trim().toUpperCase(),0]));
+  for(const range of response.valueRanges){
+    const rows=range.values||[];
+    if(rows[0]?.slice(0,4).join('|')!=='商品編號|品牌|大分類|商品名稱')throw Error('商品編號欄位不符');
+    for(const r of rows.slice(1)){
+      const sku=String(r[0]??'').trim().toUpperCase();
+      if(counts.has(sku)&&String(r[3]??'').trim())counts.set(sku,counts.get(sku)+1);
+    }
+  }
+  return counts;
+}
+function assertRestoreSkuInactive53918_(book,sku){
+  if(authoritativeSkuCounts53918_(book,[sku]).get(String(sku).trim().toUpperCase()))throw Error('編號重複：其他有效商品已使用此 SKU');
+}
+function validGeneratedProductSku53918_(sku) {
+  if(typeof sku!=='string')return false;
+  const m=/^M\d+-(\d{4,})$/.exec(sku);
+  return !!m&&Number.isSafeInteger(Number(m[1]))&&Number(m[1])>0;
+}
+// Validate all generated IDs before adding product rows or creating/appending the receipt.
+// The directory and any actual SKU-header sheet (including website sync/orphan brand sheets)
+// are checked, not only the destination groups. Trash and prior receipt IDs prevent reuse.
+function assertProductBatchSkus53918_(book,plans,expected,used,snapshot) {
+  const skus=plans.flatMap(p=>p.skus);
+  if(skus.length!==expected||!skus.length||new Set(skus).size!==skus.length||skus.some(s=>!validGeneratedProductSku53918_(s)))throw Error('批次新增 SKU 編號重複或格式不符，請管理員核對編號序列');
+  const directory=book.getSheetByName('目錄');
+  if(!directory)throw Error('品牌目錄不存在，無法核對 SKU');
+  const names=new Set(directory.getRange(1,1,Math.max(1,directory.getLastRow()),1).getDisplayValues().flat().map(v=>v.trim()).filter(Boolean));
+  const sheets=book.getSheets().filter(s=>names.has(s.getName().trim())||s.getName()==='網站同步'||s.getRange(1,1).getDisplayValue()==='商品編號');
+  if(!sheets.length)throw Error('商品資料表不存在，無法核對 SKU');
+  const response=Sheets.Spreadsheets.Values.batchGet(book.getId(),{ranges:sheets.map(s=>sheetsRange536_(s.getName(),'A:A')),valueRenderOption:'FORMATTED_VALUE'});
+  if(response.valueRanges?.length!==sheets.length)throw Error('商品編號讀取不全，請重新整理');
+  for(const [i,range] of response.valueRanges.entries()){
+    const values=range.values||[];
+    if(values[0]?.[0]!=='商品編號')throw Error('商品編號欄位不符：'+sheets[i].getName());
+    for(const [id] of values.slice(1))if(id!==undefined&&String(id).trim())used.add(String(id).trim().toUpperCase());
+  }
+  const trash=book.getSheetByName('商品回收桶');
+  if(trash&&trash.getLastRow()>0){
+    const rows=trash.getDataRange().getDisplayValues();
+    if(rows.shift()?.slice(0,4).join('|')!=='回收識別碼|品牌分頁|刪除時間|商品資料')throw Error('商品回收桶欄位不符，無法核對 SKU');
+    for(const row of rows){
+      if(row.every(v=>!v))continue;
+      let saved;try{saved=JSON.parse(row[3]);}catch{throw Error('回收商品紀錄無法核對 SKU');}
+      if(!row[0]||!Array.isArray(saved)||typeof saved[0]!=='string'||!saved[0].trim())throw Error('回收商品紀錄無法核對 SKU');
+      used.add(saved[0].trim().toUpperCase());
+    }
+  }
+  const metadata=book.getSheetByName('商品管理紀錄');
+  if(metadata&&metadata.getLastRow()>0){
+    const rows=metadata.getDataRange().getDisplayValues();
+    if(rows.shift()?.slice(0,4).join('|')!=='品牌分頁|商品編號|新增時間|刪除時間')throw Error('商品管理紀錄欄位不符，無法核對 SKU');
+    for(const row of rows){
+      if(row.every(v=>!v))continue;
+      if(!row[1]||!String(row[1]).trim())throw Error('商品管理紀錄無法核對 SKU');
+      used.add(String(row[1]).trim().toUpperCase());
+    }
+  }
+  appendHistoricalSkuRefs53918_(book,used,snapshot);
+  const conflicts=skus.filter(sku=>used.has(sku.toUpperCase()));
+  if(conflicts.length)throw Error('批次新增 SKU 已存在，請管理員核對編號序列：'+conflicts.join('、'));
+  return skus;
+}
+function productBatchAccountTag53918_() {
+  const email=requireAdmin_();
+  return Array.from(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,email),b=>(b&255).toString(16).padStart(2,'0')).join('');
+}
+function productBatchReceiptRequests53918_(book,row) {
+  let tab=book.getSheetByName(PRODUCT_BATCH_RECEIPT_TAB_53918_);
+  if(!tab){tab=book.insertSheet(PRODUCT_BATCH_RECEIPT_TAB_53918_);SpreadsheetApp.flush();}
+  const requests=[];
+  if(tab.getLastRow()===0)requests.push(writeRows_(tab,0,0,[PRODUCT_BATCH_RECEIPT_HEADER_53918_]));
+  else if(tab.getRange(1,1,1,3).getValues()[0].join('|')!==PRODUCT_BATCH_RECEIPT_HEADER_53918_.join('|'))throw Error('商品批次新增紀錄欄位不符，請管理員核對');
+  requests.push(stockAppend_(tab,[row]));return requests;
+}
+// Versioned RPC: an old deployment does not expose it, preventing a pending new UI replay through the legacy writer.
+function batchAddMixed53918(request){return rejectProductBatchHold_();}
+// Private candidate mechanism retained for later end-to-end authority and pending-state integration.
+function batchAddMixed53918_(request) {
+  return productLock_(book=>{
+    if(!request||!validProductBatchId53918_(request.requestId))throw Error('批次新增識別碼不符');
+    const {requestId,items}=request,accountTag=productBatchAccountTag53918_();
+    if(request.accountTag!==accountTag)throw Error('管理者身分已變更，請重開後台並確認原批次');
+    const fields=productBatchFields53918_(items),used=new Set();
+    const digest='v1:'+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(['product-batch-add',accountTag,fields])));
+    const prior=productBatchReceipt53918_(book,requestId,digest,fields.length,used);
+    if(prior)return {...prior,accountTag};
+    const plans=mixedBatchPlans53918_(book,items),skus=assertProductBatchSkus53918_(book,plans,fields.length,used);
+    const receipts=productBatchReceiptRequests53918_(book,[requestId,digest,JSON.stringify(skus)]);
+    writeBatchProducts5359_(book,plans,receipts);
+    return {ok:true,requestId,accountTag,skus};
+  });
+}
 
+// Strict batch contract: one durable claim per account, exact authority, atomic product+receipt.
+const PRODUCT_BATCH_CONTRACT_53919_='maodo-product-batch-envelope-v1';
+const PRODUCT_BATCH_CLAIM_TAB_53919_='商品批次處理狀態';
+const PRODUCT_BATCH_CLAIM_HEADER_53919_=['帳號摘要','服務摘要','請求識別碼','請求摘要','品項數量','狀態','已提交SKU清單'];
+function batchSnapshot53919_(){
+ requireAdminWrites_();
+ const values=PropertiesService.getScriptProperties().getProperties(),snapshot=checkoutAuthoritySnapshot53918_(values);
+ if(values.PRODUCTION_ADMIN_WRITES!=='yes')throw Error('批次新增目前為唯讀驗收');
+ return {...snapshot,values,accountTag:productBatchAccountTag53918_()};
+}
+function batchBindingFields53919_(snapshot){return {batchContract:PRODUCT_BATCH_CONTRACT_53919_,batchAuthority:snapshot.checkoutAuthority,accountTag:snapshot.accountTag};}
+function batchBindingMatches53919_(p,snapshot){
+ const b=batchBindingFields53919_(snapshot);return p.batchContract===b.batchContract&&p.batchAuthority===b.batchAuthority&&p.accountTag===b.accountTag;
+}
+function batchClaims53919_(book){
+ const tab=book.getSheetByName(PRODUCT_BATCH_CLAIM_TAB_53919_),rows=[];
+ if(!tab||tab.getLastRow()===0)return {tab,rows};
+ const raw=readFreshRows536_(book,PRODUCT_BATCH_CLAIM_TAB_53919_,'A:G',7);
+ if(raw.shift()?.join('|')!==PRODUCT_BATCH_CLAIM_HEADER_53919_.join('|'))throw Error('批次待確認紀錄欄位不符，勿重送');
+ const ids=new Set(),active=new Set();
+ for(const [i,row] of raw.entries()){
+  if(row.every(v=>v===''))continue;
+  const [accountTag,batchAuthority,requestId,digest,count,status,committedSkus]=row;
+  if(!/^[a-f0-9]{64}$/.test(accountTag)||!/^[a-f0-9]{64}$/.test(batchAuthority)||!validProductBatchId53918_(requestId)||requestId!==requestId.toLowerCase()||ids.has(requestId)||!/^v1:[A-Za-z0-9_-]{43}=?$/.test(digest)||!Number.isInteger(count)||count<1||count>200||!['PENDING','COMMITTED','CONFIRMED'].includes(status))throw Error('批次待確認紀錄無法核對，勿重送');
+  ids.add(requestId);
+  let committed=null;
+  if(status==='PENDING'){if(committedSkus!=='')throw Error('待核對批次不應含已提交清單，勿重送');}
+  else {try{committed=JSON.parse(String(committedSkus));}catch(error){throw Error('批次已提交清單無法核對，勿重送');}
+   if(!Array.isArray(committed)||committed.length!==count||new Set(committed).size!==count||committed.some(sku=>!validGeneratedProductSku53918_(sku)))throw Error('批次已提交清單無法核對，勿重送');}
+  if(status!=='CONFIRMED'){if(active.has(accountTag))throw Error('同一管理者有多筆待核對批次，勿重送');active.add(accountTag);}
+  rows.push({accountTag,batchAuthority,requestId,digest,count,status,committed,row:i+1});
+ }
+ return {tab,rows};
+}
+function batchRequest53919_(request,snapshot){
+ if(!request||Object.keys(request).sort().join('|')!=='accountTag|batchAuthority|batchContract|items|requestId'||!validProductBatchId53918_(request.requestId)||request.requestId!==request.requestId.toLowerCase()||!batchBindingMatches53919_(request,snapshot))throw Error('原批次服務或管理者不符，勿重送');
+ const {items}=request;
+ productBatchFields53918_(items);
+ if(items.some(x=>Object.keys(x).sort().join('|')!=='category|name|price|spec|status|tab'||typeof x.price!=='string'))throw Error('原批次欄位不符，勿重送');
+ const fields=items.map(x=>[x.tab,x.category,x.name,x.spec,x.price,x.status]);
+ const digest='v1:'+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(['product-batch-strict',request.batchContract,request.batchAuthority,request.accountTag,fields])));
+ return {id:request.requestId,items,digest,count:items.length};
+}
+function batchRecheck53919_(request,plans){
+ const next=batchSnapshot53919_();
+ if(!batchBindingMatches53919_(request,next))throw Error('批次服務設定或管理者已變更，勿重送');
+ if(plans)for(const p of plans)if(next.values[p.key]!==p.originalSequence)throw Error('批次商品編號已變更，勿重送');
+ return next;
+}
+function batchClaimMatch53919_(row,request,data){
+ return row.accountTag===request.accountTag&&row.batchAuthority===request.batchAuthority&&row.digest===data.digest&&row.count===data.count;
+}
+function batchAddBinding53919(){
+ const lock=LockService.getScriptLock();lock.waitLock(20000);
+ try{const snapshot=batchSnapshot53919_(),book=SpreadsheetApp.openById(snapshot.productId),state=batchClaims53919_(book);
+ const pending=state.rows.find(x=>x.accountTag===snapshot.accountTag&&x.status!=='CONFIRMED');
+ return {ok:true,...batchBindingFields53919_(snapshot),pendingRequestId:pending?pending.requestId:null};}
+ finally{lock.releaseLock();}
+}
+function batchAddMixed53919(request){
+ const lock=LockService.getScriptLock();lock.waitLock(20000);
+ try{
+  const snapshot=batchSnapshot53919_(),data=batchRequest53919_(request,snapshot),book=SpreadsheetApp.openById(snapshot.productId),state=batchClaims53919_(book);
+  let existing=state.rows.find(x=>x.requestId===data.id);
+  if(existing&&!batchClaimMatch53919_(existing,request,data))throw Error('原批次識別碼已使用，勿重送');
+  const used=new Set(),prior=productBatchReceipt53918_(book,data.id,data.digest,data.count,used);
+  if(prior){if(!existing)throw Error('原批次收據缺少待核對紀錄，勿重送');
+   if(existing.status==='PENDING'||JSON.stringify(existing.committed)!==JSON.stringify(prior.skus))throw Error('原批次收據與提交清單不符，勿重送');
+   batchRecheck53919_(request);return {...prior,...batchBindingFields53919_(snapshot),acknowledged:existing.status==='CONFIRMED'};}
+  if(existing&&existing.status!=='PENDING')throw Error('已提交批次收據缺失，勿重送');
+  if(state.rows.some(x=>x.accountTag===request.accountTag&&x.status!=='CONFIRMED'&&x.requestId!==data.id))throw Error('已有其他批次待核對，勿新增或重送');
+  const plans=mixedBatchPlans53918_(book,data.items,snapshot.values);
+  for(const plan of plans)plan.originalSequence=snapshot.values[plan.key];
+  const skus=assertProductBatchSkus53918_(book,plans,data.count,used,snapshot);
+  batchRecheck53919_(request,plans);
+  if(!existing){
+   let tab=state.tab;
+   if(!tab){tab=book.insertSheet(PRODUCT_BATCH_CLAIM_TAB_53919_);SpreadsheetApp.flush();}
+   const requests=[];
+   if(tab.getLastRow()===0)requests.push(writeRows_(tab,0,0,[PRODUCT_BATCH_CLAIM_HEADER_53919_]));
+   requests.push(stockAppend_(tab,[[request.accountTag,request.batchAuthority,data.id,data.digest,data.count,'PENDING','']]));
+   batchRecheck53919_(request,plans);
+   Sheets.Spreadsheets.batchUpdate({requests},book.getId());
+  }
+  batchRecheck53919_(request,plans);
+  const receipts=productBatchReceiptRequests53918_(book,[data.id,data.digest,JSON.stringify(skus)]);
+  const freshClaim=batchClaims53919_(book),pending=freshClaim.rows.find(x=>x.requestId===data.id);
+  if(!freshClaim.tab||!pending||pending.status!=='PENDING'||!batchClaimMatch53919_(pending,request,data))throw Error('待核對批次紀錄已變更，勿重送');
+  const commitMarker=writeRows_(freshClaim.tab,pending.row,5,[['COMMITTED',JSON.stringify(skus)]]);
+  batchRecheck53919_(request,plans);
+  PropertiesService.getScriptProperties().setProperties(Object.fromEntries(plans.map(plan=>[plan.key,plan.sequence])));
+  batchRecheck53919_(request);
+  try{Sheets.Spreadsheets.batchUpdate({requests:[...plans.flatMap(p=>p.requests),...receipts,commitMarker]},book.getId());}finally{invalidateStock536_();}
+  return {ok:true,requestId:data.id,...batchBindingFields53919_(snapshot),skus,acknowledged:false};
+ }finally{lock.releaseLock();}
+}
+function batchAddAcknowledge53919(request){
+ const lock=LockService.getScriptLock();lock.waitLock(20000);
+ try{
+ const snapshot=batchSnapshot53919_(),data=batchRequest53919_(request,snapshot),book=SpreadsheetApp.openById(snapshot.productId),state=batchClaims53919_(book);
+ const row=state.rows.find(x=>x.requestId===data.id);
+ if(!row||!batchClaimMatch53919_(row,request,data))throw Error('原批次待確認紀錄不符，勿重送');
+ const prior=productBatchReceipt53918_(book,data.id,data.digest,data.count,new Set());
+ if(!prior)throw Error('原批次收據尚無法確認，勿重送');
+ if(row.status==='PENDING'||JSON.stringify(row.committed)!==JSON.stringify(prior.skus))throw Error('原批次收據與提交清單不符，勿重送');
+ batchRecheck53919_(request);
+ if(row.status!=='CONFIRMED')Sheets.Spreadsheets.batchUpdate({requests:[writeRows_(state.tab,row.row,5,[['CONFIRMED']])]},book.getId());
+ return {...prior,...batchBindingFields53919_(snapshot),acknowledged:true};
+ }finally{lock.releaseLock();}
+}
 function speciesBrand5358_(sku,brand,tab){const dog=/^M(?:03|11)-/.test(String(sku))||/^狗[-－]/.test(String(tab).trim());return dog&&!/^狗[-－]/.test(String(brand))?'狗-'+brand:brand;}
 
 
@@ -787,13 +1300,15 @@ const OFFICIAL_EXTRA_HEADER_=['SKU','品牌','品項','規格','數量'];
 const OFFICIAL_LINK_HEADER_=['商品 SKU','庫存 SKU','基礎單位'];
 const OFFICIAL_STOP_HEADER_=['商品 SKU','停售'];
 const OFFICIAL_EVENT_HEADER_=['識別碼','時間','庫存 SKU','類型','原數量','新數量','原因','管理員'];
+const STOCK_OP_TAB_53918_='官網庫存操作摘要';
+const STOCK_OP_HEADER_53918_=['識別碼','請求摘要'];
 
 function orderBookForAdmin_() {
   return SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('ORDER_SHEET_ID'));
 }
 
 function publicStorefrontUrl() { requireAdmin_(); return 'https://maodocity.github.io/MaoDo/'; }
-function archiveNow() { requireAdminWrites_(); orderCleanupTimer(); return true; }
+function archiveNow() { requireAdminWrites_(); runOrderCleanupTimer_(); return true; }
 
 function adminStockConfig_() { return publicStockConfig_(PropertiesService.getScriptProperties()); }
 
@@ -989,6 +1504,59 @@ function stockAppend_(sheet,rows) {
   return {appendCells:{sheetId:sheet.getSheetId(),rows:rows.map(row=>({values:row.map(value=>typeof value==='boolean' ? {userEnteredValue:{boolValue:value}} : valueCell_(value))})),fields:'userEnteredValue'}};
 }
 
+// Keep the existing eight-column event ledger intact; its matching digest is
+// committed atomically with stock changes and the event in the same workbook.
+function stockOpHistory53918_(book) {
+  const events=new Map(),digests=new Map();
+  const tally=(map,key,value)=>map.set(key,map.has(key)?null:value);
+  for(const {row} of readOptionalStockTab_(book,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_))
+    tally(events,String(row[0]).toLowerCase(),true);
+  const tab=book.getSheetByName(STOCK_OP_TAB_53918_);
+  if(tab&&tab.getLastRow()>0)for(const {row} of readOptionalStockTab_(book,STOCK_OP_TAB_53918_,STOCK_OP_HEADER_53918_))
+    tally(digests,String(row[0]).toLowerCase(),row[1]);
+  return {events,digests};
+}
+function stockOpReplay53918_(history,op,digest) {
+  op=op.toLowerCase();
+  const event=history.events.get(op),record=history.digests.get(op);
+  if(!history.events.has(op)&&!history.digests.has(op))return false;
+  if(event!==true||typeof record!=='string'||!/^v1:[A-Za-z0-9_-]{43}=?$/.test(record))throw Error('庫存操作紀錄無法核對，請重新整理並由管理員查核，勿重複操作');
+  if(record!==digest)throw Error('庫存操作識別碼已使用，請勿修改原請求');
+  return true;
+}
+// An interrupted first use may leave only an empty named sheet. Its header
+// and digest rows are committed with inventory and event rows, never separately.
+// A nonempty malformed sheet is not repaired or overwritten automatically.
+function stockOpDigestRequests53918_(book,rows) {
+  let tab=book.getSheetByName(STOCK_OP_TAB_53918_);
+  if(!tab){tab=book.insertSheet(STOCK_OP_TAB_53918_);SpreadsheetApp.flush();}
+  const requests=[];
+  if(tab.getLastRow()===0)requests.push(writeRows_(tab,0,0,[STOCK_OP_HEADER_53918_]));
+  else if(tab.getRange(1,1,1,STOCK_OP_HEADER_53918_.length).getValues()[0].join('|')!==STOCK_OP_HEADER_53918_.join('|'))throw Error('庫存欄位不符：'+STOCK_OP_TAB_53918_);
+  requests.push(stockAppend_(tab,rows));
+  return requests;
+}
+function stockOpDigest53918_(kind,fields) {
+  return 'v1:'+Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify([kind,...fields])));
+}
+function stockOpRevision53918_(value) {
+  if(value===null||value===undefined)return null;
+  if(typeof value!=='string')throw Error('庫存版本欄位不符');
+  return value;
+}
+function stockOpExpiry53918_(value) {
+  const expiry=stockExpiry536_(value);
+  if(expiry===undefined)throw Error('請填寫正確、未過期的效期');
+  return expiry;
+}
+function stockOpEdits53918_(changes) {
+  if(!Array.isArray(changes)||!changes.length)throw Error('效期欄位不符');
+  const seen=new Set();
+  return changes.map(change=>{
+    if(!change||!Number.isSafeInteger(change.index)||change.index<0||typeof change.expiry!=='string'||seen.has(change.index))throw Error('批次或日期無效');
+    seen.add(change.index);return [change.index,stockOpExpiry53918_(change.expiry)];
+  }).sort((a,b)=>a[0]-b[0]);
+}
 function stockApply532(item) { return stockBatch532([item]); }
 function initializeSku533({sku,qty,reason,expiry,op}) { return stockApply532({id:sku,sku,type:'新增',qty,reason,expiry,op:op||Utilities.getUuid()}); }
 
@@ -998,14 +1566,18 @@ function stockBatch532(items) {
   const lock=LockService.getScriptLock();lock.waitLock(20000);
   try {
     const {state}=productionStockForAdmin_(), book=state.source;
-    const history=new Set(readOptionalStockTab_(book,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_).map(x=>x.row[0]));
-    const requests=[],lotChanges=[],entries=[],events=[],identities=new Set(),ops=new Set();
+    const history=stockOpHistory53918_(book);
+    const requests=[],lotChanges=[],entries=[],events=[],digests=[],identities=new Set(),ops=new Set();let replayed=false;
     for (const item of items) {
       const sku=String(item.sku||item.id||'').replace(/^SKU-/,'');
-      const op=String(item.op||''), reason=String(item.reason||'').trim();
-      if (!/^[a-f0-9-]{36}$/i.test(op)||ops.has(op)||!reason||reason.length>300||!Number.isSafeInteger(item.qty)||item.qty<0) throw Error('庫存欄位不符');
-      ops.add(op);
-      if (history.has(op)) continue;
+      // Preserve the submitted ID in the old event ledger for rollback compatibility.
+      const op=String(item.op||''),opKey=op.toLowerCase(), reason=String(item.reason||'').trim();
+      if (!/^[a-f0-9-]{36}$/i.test(op)||ops.has(opKey)||!reason||reason.length>300||!Number.isSafeInteger(item.qty)||item.qty<0) throw Error('庫存欄位不符');
+      ops.add(opKey);
+      const expiry=stockOpExpiry53918_(item.expiry),edits=item.expiryEdits;
+      if(!['新增','入庫','出庫','盤點'].includes(item.type))throw Error('庫存異動類型不符');
+      const digest=stockOpDigest53918_('batch',[sku,Boolean(item.sku),item.type,item.qty,reason,stockOpRevision53918_(item.revision),expiry,edits?[stockOpRevision53918_(edits.revision),stockOpEdits53918_(edits.changes)]:null]);
+      if(stockOpReplay53918_(history,op,digest)){replayed=true;continue;}
       const product=state.products.get(sku), link=state.links.get(sku);
       if (state.mixed.has(sku)) throw Error('混搭箱庫存由單品換算，請調整同組單品');
       if (!product && !link) throw Error('找不到商品 SKU：'+sku);
@@ -1020,7 +1592,7 @@ function stockBatch532(items) {
       const next=item.type==='入庫'?previous+item.qty:item.type==='出庫'?previous-item.qty:item.qty;
       if (!Number.isSafeInteger(next)||next<(pool?.held||0)||next>100000000) throw Error('庫存不可低於訂單保留量：'+id);
       if(reason==='修正'&&next>(previous??0))throw Error('修正不可增加庫存，請改用進貨：'+id);
-      const today=stockToday536_(),expiry=stockExpiry536_(item.expiry),edits=item.expiryEdits;
+      const today=stockToday536_();
       const lotOffset=lotChanges.length;
       if(edits&&(reason!=='修正'||previous===null||!pool||pool.revision!==edits.revision))throw Error('請重新讀取現有批次效期：'+id);
       if(expiry===undefined||(expiry&&expiry<today))throw Error('新增庫存請填寫正確、未過期的效期');
@@ -1045,11 +1617,13 @@ function stockBatch532(items) {
       }
       const action=edits&&next===previous?'效期編輯':item.type;
       events.push([op,new Date().toISOString(),id,action,previous??'',availableAfter,edits?reason+'（批次效期）':reason,email]);
+      digests.push([op,digest]);
     }
     requests.push(...writeLotQuantities536_(book,lotChanges));
     if (entries.length) requests.push(stockAppend_(managedLotsTab536_(book),entries));
-    if (events.length) requests.push(stockAppend_(stockTabForWrite_(book,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_),events));
-    if (requests.length) {Sheets.Spreadsheets.batchUpdate({requests},book.getId());invalidateStock536_();}
+    if (events.length) requests.push(stockAppend_(stockTabForWrite_(book,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_),events),...stockOpDigestRequests53918_(book,digests));
+    if(requests.length)Sheets.Spreadsheets.batchUpdate({requests},book.getId());
+    if(requests.length||replayed)invalidateStock536_();
     return true;
   } finally {lock.releaseLock();}
 }
@@ -1063,7 +1637,8 @@ function stockLink532({sku,id,factor}) {
         !state.pools.has(id)||state.pools.get(id).qty===null||sku===id||!Number.isSafeInteger(factor)||factor<1||factor>100000) throw Error('庫存對應不可用');
     if ([...state.manual.values()].some(link=>link.base===sku)) throw Error('此 SKU 已是共用庫存基礎');
     const tab=stockTabForWrite_(state.source,OFFICIAL_STOCK_LINKS_,OFFICIAL_LINK_HEADER_);
-    Sheets.Spreadsheets.batchUpdate({requests:[stockAppend_(tab,[[sku,id,factor]])]},state.source.getId());
+    try { Sheets.Spreadsheets.batchUpdate({requests:[stockAppend_(tab,[[sku,id,factor]])]},state.source.getId()); }
+    finally { invalidateStock536_(); }
     return true;
   } finally {lock.releaseLock();}
 }
@@ -1076,7 +1651,8 @@ function resumeStock534(sku) {
     const entry=readOptionalStockTab_(state.source,OFFICIAL_STOCK_STOPS_,OFFICIAL_STOP_HEADER_).find(x=>x.row[0]===sku);
     if (!entry) return true;
     const tab=state.source.getSheetByName(OFFICIAL_STOCK_STOPS_);
-    Sheets.Spreadsheets.batchUpdate({requests:[{deleteDimension:{range:{sheetId:tab.getSheetId(),dimension:'ROWS',startIndex:entry.index,endIndex:entry.index+1}}}]},state.source.getId());
+    try { Sheets.Spreadsheets.batchUpdate({requests:[{deleteDimension:{range:{sheetId:tab.getSheetId(),dimension:'ROWS',startIndex:entry.index,endIndex:entry.index+1}}}]},state.source.getId()); }
+    finally { invalidateStock536_(); }
     return true;
   } finally {lock.releaseLock();}
 }
@@ -1127,7 +1703,7 @@ function orderDate536_(value) {
 }
 
 function invalidateStock536_() {
-  try {CacheService.getScriptCache().remove('maoDo:public-stock:53917');}
+  try {CacheService.getScriptCache().remove('maoDo:public-stock:53919-batch-strict');}
   catch (error) {console.warn(error.message);}
 }
 
@@ -1301,11 +1877,12 @@ function saveStockExpiryEditor536(request){
   const lock=LockService.getScriptLock();lock.waitLock(20000);
   try{
     const {state}=productionStockForAdmin_(),pool=state.links.get(request.sku)?.pool,book=state.source;
-    if(readOptionalStockTab_(book,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_).some(x=>x.row[0]===request.op))return true;
+    const op=String(request.op),digest=stockOpDigest53918_('expiry',[request.sku,stockOpRevision53918_(request.revision),stockOpEdits53918_(request.changes)]);
+    if(stockOpReplay53918_(stockOpHistory53918_(book),op,digest)){invalidateStock536_();return true;}
     if(!pool||pool.revision!==request.revision)throw Error('庫存批次已變更，請重新載入');
     const {requests,next}=prepareStockExpiryEdits536_(book,pool,request.changes,stockToday536_());
     const events=stockTabForWrite_(book,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_);
-    requests.push(stockAppend_(events,[[request.op,new Date().toISOString(),pool.id,'效期編輯',pool.qty??'',next,'編輯 '+request.changes.length+' 筆批次效期',email]]));
+    requests.push(stockAppend_(events,[[op,new Date().toISOString(),pool.id,'效期編輯',pool.qty??'',next,'編輯 '+request.changes.length+' 筆批次效期',email]]),...stockOpDigestRequests53918_(book,[[op,digest]]));
     Sheets.Spreadsheets.batchUpdate({requests},book.getId());invalidateStock536_();
     return true;
   }finally{lock.releaseLock();}
@@ -1345,21 +1922,21 @@ function receiveStockLot536(request) {
   if (!request || !Number.isSafeInteger(request.qty) || request.qty<1 || request.qty>100000000 ||
       !/^[a-f0-9-]{36}$/i.test(request.op) || typeof request.sku!=='string' ||
       typeof request.reason!=='string' || !request.reason.trim() || request.reason.length>300) throw Error('進貨欄位不符');
-  const expiry=stockExpiry536_(request.expiry);
-  if (expiry===undefined || (expiry && expiry<stockToday536_())) throw Error('請輸入正確、未過期的效期，或留空');
+  const expiry=stockOpExpiry53918_(request.expiry),op=String(request.op),reason=request.reason.trim();
+  const digest=stockOpDigest53918_('receive',[request.sku,request.qty,reason,expiry]);
   const lock=LockService.getScriptLock(); lock.waitLock(20000);
   try {
     const {state}=productionStockForAdmin_(), src=state.source;
+    if(stockOpReplay53918_(stockOpHistory53918_(src),op,digest)){invalidateStock536_();return true;}
+    if(expiry&&expiry<stockToday536_())throw Error('請輸入正確、未過期的效期，或留空');
     const product=state.products.get(request.sku);
     if (!product || state.manual.has(request.sku) || state.mixed.has(request.sku)) throw Error('請使用共用庫存的基礎 SKU，且數量以基礎單位填寫');
-    const ops=readOptionalStockTab_(src,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_);
-    if (ops.some(x=>x.row[0]===request.op)) return true;
     const stockTab=managedLotsTab536_(src);
     const eventTab=stockTabForWrite_(src,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_);
     const qty=state.pools.get(request.sku)?.qty || 0;
     if (qty + request.qty > 100000000) throw Error('庫存超過可用範圍');
     Sheets.Spreadsheets.batchUpdate({requests:[stockAppend_(stockTab,[[product.sku,product.brand,product.name,product.spec,request.qty,expiry||'']]),
-      stockAppend_(eventTab,[[request.op,new Date().toISOString(),request.sku,'進貨批次',qty,qty+request.qty,request.reason,email]])]},src.getId());
+      stockAppend_(eventTab,[[op,new Date().toISOString(),request.sku,'進貨批次',qty,qty+request.qty,reason,email]]),...stockOpDigestRequests53918_(src,[[op,digest]])]},src.getId());
     invalidateStock536_();
     return true;
   } finally {lock.releaseLock();}
@@ -1374,12 +1951,12 @@ function managedLotsTab536_(source) {
   return sheet;
 }
 
-function sweepExpiredStock536_() {
+function sweepExpiredStock536_(guard=()=>true) {
   const props=PropertiesService.getScriptProperties(), today=stockToday536_();
-  if (props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
+  if (!guard() || props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
   const lock=LockService.getScriptLock(); lock.waitLock(20000);
   try {
-    if (props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
+    if (!guard() || props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes' || props.getProperty('V536_EXPIRY_SWEEP_DAY')===today) return;
     const book=orderBookForAdmin_(), config=adminStockConfig_();
     const {rows,ix}=publicStockCatalogRows_(props.getProperty('PRODUCT_SHEET_ID'));
     const fresh=freshOrderHeaders536_(book);
@@ -1394,6 +1971,7 @@ function sweepExpiredStock536_() {
           '效期 '+lot.expiry+'｜分頁 '+lot.sheetId+'，第 '+(lot.row+1)+' 列','V536 自動扣庫']);
       }
     }
+    if(!guard()||props.getProperty('PRODUCTION_ADMIN_WRITES')!=='yes')return;
     if (requests.length) {
       const logs=stockTabForWrite_(state.source,OFFICIAL_STOCK_EVENTS_,OFFICIAL_EVENT_HEADER_);
       requests.push(stockAppend_(logs,events));
@@ -1612,8 +2190,123 @@ function weightSpec53915_(spec){
   const grams=Math.ceil(Math.max(Number(match[1]),Number(match[2]||match[1]))*(/kg|公斤/i.test(match[3])?1000:1));
   return Number.isSafeInteger(grams)&&grams>0?grams:null;
 }
-function shippingWeights53915_(rows,ix){
-  const props=PropertiesService.getScriptProperties().getProperties();
+// Keep existing brand/catalog columns and legacy SHIP_G_ properties intact.
+// An explicit AUTO row shadows legacy values, so clearing weight cannot revive an old property.
+const SHIPPING_WEIGHT_TAB_53918_='官網配送重量';
+const SHIPPING_WEIGHT_HEADER_53918_=['商品 SKU','配送重量（g）'];
+function canonicalShippingGrams53918_(value){
+  const weight=validateShippingGrams53917_(value);
+  return weight?String(Number(weight)):'';
+}
+function canonicalWeightSku53918_(sku){return typeof sku==='string'&&sku===sku.trim()&&sku===sku.toUpperCase()&&validDetailSku_(sku);}
+function shippingWeightState53918_(book){
+  const legacy=PropertiesService.getScriptProperties().getProperties(),overrides=new Map(),legacyIds=new Set(),invalidLegacyIds=new Set();
+  for(const key of Object.keys(legacy)){
+    if(!key.startsWith('SHIP_G_'))continue;
+    const raw=key.slice(7),id=raw.trim().toUpperCase();
+    if(!canonicalWeightSku53918_(raw)||legacyIds.has(id))invalidLegacyIds.add(id);
+    legacyIds.add(id);
+  }
+  const tab=book.getSheetByName(SHIPPING_WEIGHT_TAB_53918_);
+  if(!tab||tab.getLastRow()===0)return {legacy,overrides,invalidLegacyIds};
+  const rows=readFreshRows536_(book,SHIPPING_WEIGHT_TAB_53918_,'A:B',2);
+  if(rows.shift()?.join('|')!==SHIPPING_WEIGHT_HEADER_53918_.join('|'))throw Error('配送重量紀錄欄位不符，請管理員核對');
+  for(const [i,row] of rows.entries()){
+    if(row.every(v=>v===''))continue;
+    const [sku,value]=row,text=String(value);
+    if(!canonicalWeightSku53918_(sku)||overrides.has(sku)||!(text==='AUTO'||/^\d+$/.test(text)&&Number.isSafeInteger(Number(text))&&Number(text)>0&&Number(text)<=1000000))throw Error('配送重量紀錄無法核對，請管理員核對');
+    overrides.set(sku,{row:i+1,weight:text==='AUTO'?'':String(Number(text))});
+  }
+  return {legacy,overrides,invalidLegacyIds};
+}
+function effectiveShippingWeightRecord53918_(state,sku){
+  if(state.overrides.has(sku))return {weight:state.overrides.get(sku).weight,invalid:false};
+  if(state.invalidLegacyIds.has(String(sku).trim().toUpperCase()))return {weight:'',invalid:true};
+  const value=String(state.legacy['SHIP_G_'+sku]??'').trim();
+  if(!value||/^\d+$/.test(value)&&Number(value)===0)return {weight:'',invalid:false};
+  const old=Number(value);
+  if(!/^\d+$/.test(value)||!Number.isSafeInteger(old)||old<1||old>1000000)return {weight:'',invalid:true};
+  return {weight:String(old),invalid:false};
+}
+function effectiveShippingGrams53918_(state,sku){return effectiveShippingWeightRecord53918_(state,sku).weight;}
+// Read-only rollback plan for an administrator after freezing writes. Never applies properties.
+function shippingWeightRollbackPlan53918_(){
+  requireAdmin_();
+  const state=shippingWeightState53918_(productBook_());
+  return [...state.overrides].map(([sku,row])=>({sku,key:'SHIP_G_'+sku,action:row.weight?'set':'delete',
+    value:row.weight,legacy:String(state.legacy['SHIP_G_'+sku]??'')}));
+}
+function shippingWeightRequests53918_(book,changes,state,newProduct=false){
+  if(!changes.size)return [];
+  if([...changes.keys()].some(sku=>!canonicalWeightSku53918_(sku)))throw Error('配送重量商品編號不符，請管理員核對');
+  const counts=authoritativeSkuCounts53918_(book,changes.keys()),expected=newProduct?0:1;
+  if([...counts.values()].some(n=>n!==expected))throw Error('配送重量商品編號不唯一，請管理員核對');
+  let tab=book.getSheetByName(SHIPPING_WEIGHT_TAB_53918_);
+  if(!tab){tab=book.insertSheet(SHIPPING_WEIGHT_TAB_53918_);SpreadsheetApp.flush();}
+  const requests=[],appended=[];
+  if(tab.getLastRow()===0)requests.push(writeRows_(tab,0,0,[SHIPPING_WEIGHT_HEADER_53918_]));
+  else if(tab.getRange(1,1,1,2).getValues()[0].join('|')!==SHIPPING_WEIGHT_HEADER_53918_.join('|'))throw Error('配送重量紀錄欄位不符，請管理員核對');
+  for(const [sku,weight] of changes){
+    if(!canonicalWeightSku53918_(sku))throw Error('配送重量商品編號不符');
+    const value=canonicalShippingGrams53918_(weight)||'AUTO',prior=state.overrides.get(sku);
+    if(prior)requests.push(writeRows_(tab,prior.row,1,[[value]]));
+    else appended.push([sku,value]);
+  }
+  if(appended.length)requests.push(stockAppend_(tab,appended));
+  return requests;
+}
+// The public website-sync sheet can lag a committed brand edit. Compare current
+// source rows before checkout; a stale group peer can also change inferred box weight.
+function checkoutProductPending53918_(book,rows,ix){
+  if(!Number.isInteger(ix['群組價格'])||ix['群組價格']<0)throw Error('商品價格欄位不存在');
+  const directory=book.getSheetByName('目錄');
+  if(!directory)throw Error('品牌目錄不存在');
+  const names=[...new Set(directory.getRange(1,1,Math.max(1,directory.getLastRow()),1).getDisplayValues().flat().map(v=>v.trim()).filter(Boolean))];
+  const present=new Set(book.getSheets().map(s=>s.getName()));
+  const tabs=[...new Set(names.map(name=>present.has(name)?name:present.has(name+' ')?name+' ':null).filter(Boolean))];
+  if(!tabs.length)throw Error('商品來源不存在');
+  const response=Sheets.Spreadsheets.Values.batchGet(book.getId(),{ranges:tabs.map(t=>sheetsRange536_(t,'A:N')),valueRenderOption:'FORMATTED_VALUE'});
+  if(response.valueRanges?.length!==tabs.length)throw Error('商品來源讀取不全');
+  const metadata=productMetadata_(book),source=new Map(),duplicates=new Set(),duplicateGroups=new Set(),noncanonical=new Set();
+  const trim=x=>String(x??'').trim();
+  const price=x=>{const raw=trim(x).replace(/,/g,'');const n=Number(raw);return raw&&Number.isFinite(n)&&n>=0?n:null;};
+  const group=(sku,category,name)=>trim(name)?JSON.stringify([sku.toUpperCase().split('-')[0],trim(category),trim(name)]):'';
+  const signature=(sku,brand,category,name,status,spec,cost,groupName,option)=>JSON.stringify([sku,trim(brand),trim(category),trim(name),trim(status),trim(spec),price(cost),trim(groupName),trim(option)]);
+  for(const [j,range] of response.valueRanges.entries()){
+    const found=range.values||[];
+    if(!found.length||found[0].slice(0,12).join('|')!==PRODUCT_HEADER_)throw Error('商品來源欄位不符');
+    for(const r of found.slice(1)){
+      const sku=trim(r[0]);
+      if(!sku||!trim(r[3])||(metadata.get(JSON.stringify([tabs[j],r[0]]))?.deleted&&found[0][13]!=='新增時間'))continue;
+      const id=sku.toUpperCase(),entry={sku,signature:signature(sku,speciesBrand5358_(sku,r[1],tabs[j]),r[2],r[3],r[4],r[5],r[6],r[10],r[11]),group:group(id,r[2],r[10]),status:trim(r[4])};
+      if(sku!==id)noncanonical.add(id);
+      if(source.has(id)){duplicates.add(id);if(entry.group)duplicateGroups.add(entry.group);if(source.get(id).group)duplicateGroups.add(source.get(id).group);}
+      else source.set(id,entry);
+    }
+  }
+  const seen=new Set(),pendingIds=new Set(),groups=new Set(duplicateGroups),publicGroups=new Map(),publicVariants=new Map();
+  const markGroup=g=>{if(g)groups.add(g);};
+  for(const r of rows){
+    const sku=trim(r[ix['商品編號']]),id=sku.toUpperCase();
+    if(!sku)continue;
+    const entry=source.get(id),g=group(id,r[ix['大分類']],r[ix['商品群組']]);
+    const current=signature(sku,speciesBrand5358_(sku,r[ix['品牌']],'') ,r[ix['大分類']],r[ix['商品名稱']],r[ix['上架狀態']],r[ix['規格']],r[ix['群組價格']],r[ix['商品群組']],r[ix['選項名稱']]);
+    if(sku!==id||seen.has(id)||duplicates.has(id)||noncanonical.has(id)||!entry||entry.signature!==current){pendingIds.add(id);markGroup(g);markGroup(entry?.group);}
+    if(!publicGroups.has(id))publicGroups.set(id,new Set());
+    if(g)publicGroups.get(id).add(g);
+    if(!publicVariants.has(id))publicVariants.set(id,new Set());
+    publicVariants.get(id).add(sku);
+    seen.add(id);
+  }
+  // A newly added or missing listed source peer could change automatic weight inference.
+  for(const [id,entry] of source)if(!seen.has(id)&&['上架','預購','下架'].includes(entry.status)){pendingIds.add(id);markGroup(entry.group);}
+  for(const [id,linked] of publicGroups)if([...linked].some(g=>groups.has(g)))pendingIds.add(id);
+  const pending=new Set(pendingIds);
+  for(const id of pendingIds)for(const sku of publicVariants.get(id)||[])pending.add(sku);
+  return [...pending].sort();
+}
+function shippingWeights53915_(rows,ix,book=productBook_()){
+  const shippingState=shippingWeightState53918_(book);
   const items=rows.filter(r=>r[ix['商品編號']]).map(r=>{
     const sku=String(r[ix['商品編號']]).trim(), spec=String(r[ix['規格']]||'').normalize('NFKC');
     const key=visibilityKey53915_('group',r[ix['品牌']],sku,r[ix['大分類']],r[ix['商品群組']]||'');
@@ -1630,7 +2323,8 @@ function shippingWeights53915_(rows,ix){
     unitWeights.get(p.key).add(p.weight);
   }
   return new Map(items.map(p=>{
-    const explicit=Number(props['SHIP_G_'+p.sku]||0);
+    const record=effectiveShippingWeightRecord53918_(shippingState,p.sku),explicit=Number(record.weight);
+    if(record.invalid)return [p.sku,null];
     if(explicit>0)return [p.sku,explicit];
     const weights=unitWeights.get(p.key),weight=p.weight||(weights?.size===1?[...weights][0]:null);
     let grams=p.isCase?(p.multiplier&&weight?weight*p.multiplier:null):p.weight;
